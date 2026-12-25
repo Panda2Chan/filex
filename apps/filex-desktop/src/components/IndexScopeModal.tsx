@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, FolderPlus, RefreshCw, X } from 'lucide-react';
 import { filexApi } from '../lib/bridge';
 import type { SuggestedRoot } from '../types';
@@ -10,37 +10,84 @@ interface IndexScopeModalProps {
   onApply: (roots: string[]) => Promise<void>;
 }
 
+function cleanDisplayPath(raw: string): string {
+  const s = raw.trim();
+  if (s.startsWith('\\\\?\\UNC\\')) return `\\\\${s.slice(8)}`;
+  if (s.startsWith('\\\\?\\')) return s.slice(4);
+  return s;
+}
+
+function normalizeRootKey(raw: string): string {
+  let s = cleanDisplayPath(raw);
+  if (/^[a-zA-Z]:/.test(s)) {
+    s = s.replace(/\//g, '\\').toLowerCase();
+    while (s.length > 3 && s.endsWith('\\')) s = s.slice(0, -1);
+    if (s.length === 2 && s.endsWith(':')) s = `${s}\\`;
+    return s;
+  }
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+function dedupCleanPaths(paths: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of paths) {
+    const clean = cleanDisplayPath(raw);
+    if (!clean) continue;
+    const key = normalizeRootKey(clean);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(clean);
+    }
+  }
+  return result;
+}
+
 export function IndexScopeModal({
   currentRoots,
   indexing,
   onClose,
   onApply,
 }: IndexScopeModalProps) {
-  const [selected, setSelected] = useState<string[]>(currentRoots);
+  const [selected, setSelected] = useState<string[]>(() => dedupCleanPaths(currentRoots));
   const [suggested, setSuggested] = useState<SuggestedRoot[]>([]);
   const [customPath, setCustomPath] = useState('');
+  const userEditedRef = useRef(false);
 
   useEffect(() => {
-    setSelected(currentRoots);
+    if (!userEditedRef.current) {
+      setSelected(dedupCleanPaths(currentRoots));
+    }
   }, [currentRoots]);
 
   useEffect(() => {
     void filexApi.getSuggestedRoots().then(setSuggested).catch(console.error);
   }, []);
 
+  const isSelected = (path: string) => {
+    const key = normalizeRootKey(path);
+    return selected.some((p) => normalizeRootKey(p) === key);
+  };
+
   const toggleRoot = (path: string) => {
+    userEditedRef.current = true;
+    const clean = cleanDisplayPath(path);
+    const key = normalizeRootKey(clean);
     setSelected((prev) =>
-      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path],
+      prev.some((p) => normalizeRootKey(p) === key)
+        ? prev.filter((p) => normalizeRootKey(p) !== key)
+        : [...prev, clean],
     );
   };
 
   const handleAddCustom = (e: React.FormEvent) => {
     e.preventDefault();
-    const p = customPath.trim();
+    const p = cleanDisplayPath(customPath);
     if (!p) return;
-    if (!selected.includes(p)) {
-      setSelected((prev) => [...prev, p]);
-    }
+    userEditedRef.current = true;
+    const key = normalizeRootKey(p);
+    setSelected((prev) => (prev.some((x) => normalizeRootKey(x) === key) ? prev : [...prev, p]));
     setCustomPath('');
   };
 
@@ -74,9 +121,9 @@ export function IndexScopeModal({
           {suggested.length > 0 && (
             <div className="space-y-2">
               <div className="text-[11px] font-medium text-[#8A94A6]">常用位置（一键勾选）</div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {suggested.map((item) => {
-                  const checked = selected.includes(item.path);
+                  const checked = isSelected(item.path);
                   return (
                     <button
                       key={item.path}

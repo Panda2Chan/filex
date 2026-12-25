@@ -70,6 +70,36 @@ export function App() {
   ] as const;
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const queryRef = useRef(query);
+  const sortByRef = useRef(sortBy);
+  const statsRef = useRef<IndexStats | null>(stats);
+
+  queryRef.current = query;
+  sortByRef.current = sortBy;
+  statsRef.current = stats;
+
+  const normalizeRootKey = useCallback((raw: string) => {
+    let s = raw.trim();
+    if (s.startsWith('\\\\?\\UNC\\')) {
+      s = `\\\\${s.slice(8)}`;
+    } else if (s.startsWith('\\\\?\\')) {
+      s = s.slice(4);
+    }
+    if (/^[a-zA-Z]:/.test(s)) {
+      s = s.replace(/\//g, '\\').toLowerCase();
+      while (s.length > 3 && s.endsWith('\\')) {
+        s = s.slice(0, -1);
+      }
+      if (s.length === 2 && s.endsWith(':')) {
+        s = `${s}\\`;
+      }
+      return s;
+    }
+    while (s.length > 1 && s.endsWith('/')) {
+      s = s.slice(0, -1);
+    }
+    return s;
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -87,6 +117,14 @@ export function App() {
       setStats(nextStats);
       setRuntime(nextRuntime);
       setDeepIndexing(Boolean(nextRuntime.indexing_deep));
+      if (nextRuntime.active_shortcut_preset) {
+        const idx = SHORTCUT_PRESETS.indexOf(
+          nextRuntime.active_shortcut_preset as (typeof SHORTCUT_PRESETS)[number],
+        );
+        if (idx >= 0) {
+          setShortcutPresetIdx(idx);
+        }
+      }
     } catch (err) {
       console.error(err);
     }
@@ -104,17 +142,26 @@ export function App() {
   }, [runtime, showToast]);
 
   const handleCycleShortcut = useCallback(async () => {
-    const nextIdx = (shortcutPresetIdx + 1) % SHORTCUT_PRESETS.length;
+    const activePreset = runtime?.active_shortcut_preset;
+    const currentIdx = activePreset
+      ? SHORTCUT_PRESETS.indexOf(activePreset as (typeof SHORTCUT_PRESETS)[number])
+      : shortcutPresetIdx;
+    const baseIdx = currentIdx >= 0 ? currentIdx : shortcutPresetIdx;
+    const nextIdx = (baseIdx + 1) % SHORTCUT_PRESETS.length;
     setShortcutPresetIdx(nextIdx);
     const preset = SHORTCUT_PRESETS[nextIdx];
     try {
       const label = await filexApi.setGlobalShortcut(preset);
-      setRuntime((prev) => (prev ? { ...prev, active_shortcut: label } : prev));
-      showToast(`全局唤起快捷键已切换为 ${label}`);
+      setRuntime((prev) =>
+        prev
+          ? { ...prev, active_shortcut: label, active_shortcut_preset: preset }
+          : prev,
+      );
+      showToast(`全局唤起快捷键已切换为 ${label}（已保存）`);
     } catch (err) {
       showToast(String(err));
     }
-  }, [shortcutPresetIdx, showToast]);
+  }, [runtime?.active_shortcut_preset, shortcutPresetIdx, showToast]);
 
   const handleReconnectService = useCallback(async () => {
     try {
@@ -132,19 +179,30 @@ export function App() {
     }
   }, [showToast]);
 
-  const runSearch = useCallback(async (raw: string, sort: SortBy) => {
-    try {
-      const [resp, cmdItems] = await Promise.all([
-        filexApi.searchEntries({ raw, limit: 80, sort_by: sort }),
-        filexApi.queryCommands(raw),
-      ]);
-      setSearchResp(resp);
-      setCommands(cmdItems);
-      setSelectedIdx(0);
-    } catch (err) {
-      console.error(err);
-    }
-  }, []);
+  const runSearch = useCallback(
+    async (raw: string, sort: SortBy) => {
+      try {
+        const [resp, cmdItems] = await Promise.all([
+          filexApi.searchEntries({ raw, limit: 80, sort_by: sort }),
+          filexApi.queryCommands(raw),
+        ]);
+        setSearchResp(resp);
+        setCommands(cmdItems);
+        setSelectedIdx(0);
+        // 若后台索引已就绪但前端统计仍停留在空状态，自动补拉一次最新统计与索引目录
+        const curStats = statsRef.current;
+        if (
+          resp.indexed_entries > 0 &&
+          (!curStats || curStats.total_entries === 0 || curStats.roots.length === 0)
+        ) {
+          void loadStats();
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    },
+    [loadStats],
+  );
 
   const loadApps = useCallback(async (raw: string, refresh = false) => {
     setAppsLoading(true);
@@ -197,6 +255,7 @@ export function App() {
 
   // 监听内置更新事件（启动静默发现新版本、下载安装进度、托盘菜单“检查更新”）
   useEffect(() => {
+    let disposed = false;
     let unlistenAvail: (() => void) | undefined;
     let unlistenProg: (() => void) | undefined;
     let unlistenOpen: (() => void) | undefined;
@@ -205,23 +264,27 @@ export function App() {
         setUpdateInfo(info);
       })
       .then((fn) => {
-        unlistenAvail = fn;
+        if (disposed) fn();
+        else unlistenAvail = fn;
       });
     void filexApi
       .onUpdateProgress((prog) => {
         setUpdateProgress(prog);
       })
       .then((fn) => {
-        unlistenProg = fn;
+        if (disposed) fn();
+        else unlistenProg = fn;
       });
     void filexApi
       .onOpenUpdateCheck(() => {
         void handleCheckUpdate(true);
       })
       .then((fn) => {
-        unlistenOpen = fn;
+        if (disposed) fn();
+        else unlistenOpen = fn;
       });
     return () => {
+      disposed = true;
       unlistenAvail?.();
       unlistenProg?.();
       unlistenOpen?.();
@@ -230,6 +293,7 @@ export function App() {
 
   // 窗口通过快捷键或菜单栏图标唤起时，自动聚焦并全选搜索框
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void filexApi
       .onWindowShown(() => {
@@ -237,40 +301,47 @@ export function App() {
         inputRef.current?.select();
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
 
-  // 监听后台索引完成与第二阶段体积补全事件，就绪瞬间自动刷新统计和搜索结果
+  // 监听后台索引完成与第二阶段体积补全事件（保持稳定订阅，避免输入搜索词时反复解绑漏收事件）
   useEffect(() => {
+    let disposed = false;
     let unlistenReady: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
     void filexApi
       .onIndexReady((readyStats) => {
         setStats(readyStats);
+        setRuntime((prev) => (prev ? { ...prev, indexing_initial: false } : prev));
         if (readyStats.scanner_backend !== 'parallel-walk-fast') {
           setDeepIndexing(false);
         }
-        void runSearch(query, sortBy);
+        void runSearch(queryRef.current, sortByRef.current);
       })
       .then((fn) => {
-        unlistenReady = fn;
+        if (disposed) fn();
+        else unlistenReady = fn;
       });
     void filexApi
       .onIndexProgress((running) => {
         setDeepIndexing(running);
       })
       .then((fn) => {
-        unlistenProgress = fn;
+        if (disposed) fn();
+        else unlistenProgress = fn;
       });
     return () => {
+      disposed = true;
       unlistenReady?.();
       unlistenProgress?.();
     };
-  }, [query, sortBy, runSearch]);
+  }, [runSearch]);
 
   // 启动时加载状态，并在后台异步索引刚完成时自动刷新一次
   useEffect(() => {
@@ -360,12 +431,18 @@ export function App() {
     [showToast],
   );
 
+  const handleOpenScopeModal = useCallback(() => {
+    setScopeModalOpen(true);
+    void loadStats();
+  }, [loadStats]);
+
   const handleApplyIndexRoots = useCallback(
     async (roots: string[]) => {
       setIndexing(true);
       try {
         const nextStats = await filexApi.reindexPaths(roots);
         setStats(nextStats);
+        setRuntime((prev) => (prev ? { ...prev, indexing_initial: false } : prev));
         setScopeModalOpen(false);
         await runSearch(query, sortBy);
         if (view === 'storage') {
@@ -384,12 +461,45 @@ export function App() {
     [loadStorage, query, runSearch, showToast, sortBy, view],
   );
 
+  const handleSelectDisk = useCallback(
+    async (mountPoint: string) => {
+      const existingRoots = stats?.roots ?? [];
+      const targetKey = normalizeRootKey(mountPoint);
+      const alreadyIndexed = existingRoots.some((r) => normalizeRootKey(r) === targetKey);
+      if (alreadyIndexed) {
+        setStoragePath(mountPoint);
+        await loadStorage(mountPoint);
+        return;
+      }
+
+      // 将未索引的盘符追加进现有索引范围，避免覆盖清空用户已选的其他盘符
+      const mergedRoots = [...existingRoots, mountPoint];
+      setIndexing(true);
+      try {
+        const nextStats = await filexApi.reindexPaths(mergedRoots);
+        setStats(nextStats);
+        setRuntime((prev) => (prev ? { ...prev, indexing_initial: false } : prev));
+        setStoragePath(mountPoint);
+        await loadStorage(mountPoint);
+        showToast(
+          `已将 ${mountPoint} 加入索引：共 ${nextStats.total_entries.toLocaleString()} 项 (${nextStats.scan_duration_ms} ms)`,
+        );
+      } catch (err) {
+        showToast(`扫描失败: ${String(err)}`);
+      } finally {
+        setIndexing(false);
+      }
+    },
+    [loadStorage, normalizeRootKey, showToast, stats?.roots],
+  );
+
   const handleReindex = useCallback(
     async (path: string) => {
       setIndexing(true);
       try {
         const nextStats = await filexApi.reindexPaths([path]);
         setStats(nextStats);
+        setRuntime((prev) => (prev ? { ...prev, indexing_initial: false } : prev));
         setStoragePath(path);
         await loadStorage(path);
         showToast(`索引完成：${nextStats.total_entries.toLocaleString()} 项 (${nextStats.scan_duration_ms} ms)`);
@@ -705,7 +815,7 @@ export function App() {
         </div>
 
         {view === 'search' && searchResp && (
-          <span className="text-[11px] text-[#7A8599] tabular-nums shrink-0">
+          <span className="hidden min-[640px]:inline text-[11px] text-[#7A8599] tabular-nums shrink-0 whitespace-nowrap">
             {searchResp.total_matched.toLocaleString()} 命中 · {formatDurationUs(searchResp.elapsed_us)}
           </span>
         )}
@@ -713,7 +823,7 @@ export function App() {
         <button
           type="button"
           onClick={() => void handleTogglePin()}
-          className={`p-1.5 rounded transition-colors cursor-pointer ${
+          className={`p-1.5 rounded transition-colors cursor-pointer shrink-0 ${
             runtime?.pinned
               ? 'text-[#38BDF8] bg-[#38BDF8]/15'
               : 'text-[#7A8599] hover:text-[#E6EAF0] hover:bg-[#242830]'
@@ -726,7 +836,7 @@ export function App() {
         <button
           type="button"
           onClick={() => void filexApi.hideMainWindow()}
-          className="p-1.5 rounded text-[#7A8599] hover:text-[#E6EAF0] hover:bg-[#242830] transition-colors cursor-pointer"
+          className="p-1.5 rounded text-[#7A8599] hover:text-[#E6EAF0] hover:bg-[#242830] transition-colors cursor-pointer shrink-0"
           title="隐藏窗口 (Esc)"
         >
           <X className="w-4 h-4" />
@@ -734,60 +844,66 @@ export function App() {
       </header>
 
       {/* 视图导航与排序条 */}
-      <nav className="flex items-center justify-between px-3.5 h-10 border-b border-[#272B33] bg-[#14161A] shrink-0">
-        <div className="flex items-center gap-1">
+      <nav className="flex items-center justify-between gap-2 px-3.5 h-10 border-b border-[#272B33] bg-[#14161A] shrink-0 min-w-0 overflow-hidden whitespace-nowrap">
+        <div className="flex items-center gap-1 min-w-0">
           <button
             type="button"
             onClick={() => setView('search')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
               view === 'search'
                 ? 'bg-[#21252D] text-[#E6EAF0] font-medium'
                 : 'text-[#8A94A6] hover:text-[#E6EAF0]'
             }`}
           >
-            <Search className="w-3.5 h-3.5" />
+            <Search className="w-3.5 h-3.5 shrink-0" />
             全局搜索
-            <kbd className="text-[10px] text-[#687385] font-mono ml-0.5">{modLabel}1</kbd>
+            <kbd className="hidden min-[720px]:inline text-[10px] text-[#687385] font-mono ml-0.5">
+              {modLabel}1
+            </kbd>
           </button>
 
           <button
             type="button"
             onClick={() => setView('apps')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
               view === 'apps'
                 ? 'bg-[#21252D] text-[#E6EAF0] font-medium'
                 : 'text-[#8A94A6] hover:text-[#E6EAF0]'
             }`}
           >
-            <AppWindow className="w-3.5 h-3.5" />
+            <AppWindow className="w-3.5 h-3.5 shrink-0" />
             应用关键文件
-            <kbd className="text-[10px] text-[#687385] font-mono ml-0.5">{modLabel}2</kbd>
+            <kbd className="hidden min-[720px]:inline text-[10px] text-[#687385] font-mono ml-0.5">
+              {modLabel}2
+            </kbd>
           </button>
 
           <button
             type="button"
             onClick={() => setView('storage')}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
               view === 'storage'
                 ? 'bg-[#21252D] text-[#E6EAF0] font-medium'
                 : 'text-[#8A94A6] hover:text-[#E6EAF0]'
             }`}
           >
-            <HardDrive className="w-3.5 h-3.5" />
+            <HardDrive className="w-3.5 h-3.5 shrink-0" />
             磁盘空间分析
-            <kbd className="text-[10px] text-[#687385] font-mono ml-0.5">{modLabel}3</kbd>
+            <kbd className="hidden min-[720px]:inline text-[10px] text-[#687385] font-mono ml-0.5">
+              {modLabel}3
+            </kbd>
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {updateInfo?.available && updateInfo.latest_version && (
             <button
               type="button"
               onClick={() => setUpdateModalOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40 hover:bg-[#38BDF8]/25 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40 hover:bg-[#38BDF8]/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title="点击一键下载安装并重启到最新版本"
             >
-              <Download className="w-3 h-3" />
+              <Download className="w-3 h-3 shrink-0" />
               发现新版本 v{updateInfo.latest_version}
             </button>
           )}
@@ -795,14 +911,14 @@ export function App() {
             <button
               type="button"
               onClick={cycleSort}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] text-[#B6C0D0] bg-[#1B1E24] border border-[#272B33] hover:border-[#38BDF8]/50 cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] text-[#B6C0D0] bg-[#1B1E24] border border-[#272B33] hover:border-[#38BDF8]/50 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <ArrowUpDown className="w-3 h-3 text-[#38BDF8]" />
+              <ArrowUpDown className="w-3 h-3 text-[#38BDF8] shrink-0" />
               {sortLabel[sortBy]}
             </button>
           )}
           {!isTauriRuntime() && (
-            <span className="text-[10px] px-2 py-0.5 rounded bg-[#F59E0B]/15 text-[#F59E0B]">
+            <span className="text-[10px] px-2 py-0.5 rounded bg-[#F59E0B]/15 text-[#F59E0B] whitespace-nowrap shrink-0">
               浏览器预览模式
             </span>
           )}
@@ -810,7 +926,7 @@ export function App() {
       </nav>
 
       {/* 主内容区域 */}
-      <main className="flex flex-1 min-h-0 relative">
+      <main className="flex flex-1 min-h-0 min-w-0 overflow-hidden relative">
         {view === 'search' && (
           <SearchPane
             hits={searchResp?.hits ?? []}
@@ -828,7 +944,7 @@ export function App() {
             }}
             onInsertSyntax={insertSyntaxToken}
             onExecuteCommand={(cmd, secondary) => void handleExecuteCommand(cmd, secondary)}
-            onOpenScopeModal={() => setScopeModalOpen(true)}
+            onOpenScopeModal={handleOpenScopeModal}
           />
         )}
 
@@ -852,11 +968,13 @@ export function App() {
         {view === 'storage' && (
           <StoragePane
             overview={storage}
+            indexedRoots={stats?.roots ?? []}
             selectedIndex={selectedIdx}
             indexing={indexing}
             onSelect={setSelectedIdx}
             onDrillDown={(p) => setStoragePath(p)}
             onNavigateUp={() => setStoragePath(storage?.parent_path ?? undefined)}
+            onSelectDisk={(p) => void handleSelectDisk(p)}
             onReindexPath={(p) => void handleReindex(p)}
             onReveal={(p) => void handleReveal(p)}
             onMoveToTrash={handleMoveToTrash}
@@ -864,20 +982,20 @@ export function App() {
         )}
 
         {toast && (
-          <div className="absolute bottom-3 right-4 px-3 py-1.5 rounded bg-[#21252D] border border-[#38BDF8]/50 text-xs text-[#E6EAF0] shadow-lg">
+          <div className="absolute bottom-3 right-4 px-3 py-1.5 rounded bg-[#21252D] border border-[#38BDF8]/50 text-xs text-[#E6EAF0] shadow-lg max-w-[80%] truncate">
             {toast}
           </div>
         )}
       </main>
 
       {/* 底部快捷键与索引引擎状态栏 */}
-      <footer className="flex items-center justify-between px-4 h-8 border-t border-[#272B33] bg-[#121418] text-[11px] text-[#7A8599] shrink-0">
-        <div className="flex items-center gap-3">
+      <footer className="flex items-center justify-between gap-2 px-3 h-8 border-t border-[#272B33] bg-[#121418] text-[11px] text-[#7A8599] shrink-0 overflow-hidden whitespace-nowrap">
+        <div className="flex items-center gap-2 min-w-0 overflow-hidden">
           <button
             type="button"
             onClick={() => void handleCycleShortcut()}
-            title="点击切换全局唤起快捷键（避开与其他启动器冲突）"
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer"
+            title="点击切换全局唤起快捷键（避开与其他启动器冲突，自动保存）"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
             <kbd
               className={`font-mono ${
@@ -886,23 +1004,23 @@ export function App() {
             >
               {runtime?.active_shortcut ?? '热键被占用·点击切换'}
             </kbd>
-            <span>显隐</span>
+            <span className="hidden min-[740px]:inline">显隐</span>
           </button>
-          <span>
+          <span className="hidden min-[680px]:inline shrink-0">
             <kbd className="font-mono text-[#B6C0D0]">↑↓</kbd> 选择
           </span>
-          <span>
+          <span className="hidden min-[780px]:inline shrink-0">
             <kbd className="font-mono text-[#B6C0D0]">Enter</kbd> 打开
           </span>
-          <span>
+          <span className="hidden min-[880px]:inline shrink-0">
             <kbd className="font-mono text-[#B6C0D0]">Tab</kbd> 解剖/定位
           </span>
-          <span>
+          <span className="hidden min-[980px]:inline shrink-0">
             <kbd className="font-mono text-[#B6C0D0]">{modLabel}1/2/3</kbd> 切视图
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 tabular-nums">
+        <div className="flex items-center gap-2 tabular-nums shrink-0">
           <button
             type="button"
             onClick={() => void handleReconnectService()}
@@ -911,10 +1029,10 @@ export function App() {
                 ? `已通过 ${runtime.ipc_endpoint} 直连后台常驻服务（点击刷新）`
                 : `未连接后台服务，当前使用内置索引（点击尝试连接 ${runtime?.ipc_endpoint ?? 'IPC'}）`
             }
-            className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
             <span
-              className={`w-1.5 h-1.5 rounded-full ${
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                 runtime?.service_connected ? 'bg-emerald-400' : 'bg-[#38BDF8]'
               }`}
             />
@@ -925,10 +1043,10 @@ export function App() {
 
           {runtime?.watcher.active && (
             <span
-              className="flex items-center gap-1 text-[#7A8599]"
+              className="hidden min-[920px]:flex items-center gap-1 text-[#7A8599] shrink-0"
               title={`实时增量监听后端: ${runtime.watcher.backend}`}
             >
-              <Radio className="w-3 h-3 text-emerald-400" />
+              <Radio className="w-3 h-3 text-emerald-400 shrink-0" />
               {runtime.watcher.backend}
               {runtime.watcher.events_applied > 0 ? ` (+${runtime.watcher.events_applied})` : ''}
             </span>
@@ -937,26 +1055,41 @@ export function App() {
           {stats ? (
             <button
               type="button"
-              onClick={() => setScopeModalOpen(true)}
-              title={`当前索引目录：\n${stats.roots.join('\n')}\n（点击管理索引范围）`}
-              className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+              onClick={handleOpenScopeModal}
+              title={`当前索引目录：\n${stats.roots.join('\n') || '（暂无）'}\n（点击管理索引范围）`}
+              className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] hover:text-[#E6EAF0] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <FolderSearch className="w-3 h-3 text-[#38BDF8]" />
-              <span>
-                索引范围 · {stats.roots.length} 目录 · {stats.total_entries.toLocaleString()} 项 ·{' '}
-                {formatBytes(stats.total_size)}
-              </span>
+              <FolderSearch
+                className={`w-3 h-3 text-[#38BDF8] shrink-0 ${
+                  runtime?.indexing_initial && stats.total_entries === 0 ? 'animate-pulse' : ''
+                }`}
+              />
+              {runtime?.indexing_initial && stats.total_entries === 0 ? (
+                <span>
+                  索引范围 · {stats.roots.length} 目录 · 正在扫描...
+                </span>
+              ) : (
+                <span>
+                  索引范围 · {stats.roots.length} 目录
+                  <span className="hidden min-[720px]:inline">
+                    {' '}
+                    · {stats.total_entries.toLocaleString()} 项 · {formatBytes(stats.total_size)}
+                  </span>
+                </span>
+              )}
               {deepIndexing && (
-                <span className="text-[10px] text-[#38BDF8] animate-pulse">· 补全目录体积中</span>
+                <span className="hidden min-[900px]:inline text-[10px] text-[#38BDF8] animate-pulse">
+                  · 补全中
+                </span>
               )}
             </button>
           ) : (
             <button
               type="button"
-              onClick={() => setScopeModalOpen(true)}
-              className="flex items-center gap-1.5 hover:text-[#E6EAF0] cursor-pointer"
+              onClick={handleOpenScopeModal}
+              className="flex items-center gap-1.5 hover:text-[#E6EAF0] cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <FolderSearch className="w-3 h-3 text-[#38BDF8] animate-pulse" />
+              <FolderSearch className="w-3 h-3 text-[#38BDF8] animate-pulse shrink-0" />
               正在初始化索引...
             </button>
           )}
@@ -964,7 +1097,7 @@ export function App() {
             type="button"
             onClick={() => void handleCheckUpdate(true)}
             title="点击检查 FileX 新版本并支持一键更新"
-            className={`px-1.5 py-0.5 rounded font-mono hover:bg-[#1E232B] transition-colors cursor-pointer ${
+            className={`px-1.5 py-0.5 rounded font-mono hover:bg-[#1E232B] transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
               updateInfo?.available
                 ? 'text-[#38BDF8] font-medium'
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'

@@ -60,15 +60,65 @@ pub fn split_command_line(raw: &str) -> (String, Option<String>) {
     }
 }
 
-/// 清理 Windows `DisplayIcon` 中的图标索引后缀（例如 `C:\App\app.exe,0` -> `C:\App\app.exe`）
-pub fn normalize_icon_executable(raw: &str) -> Option<String> {
+/// 判断可执行文件路径是否为卸载程序或系统通用命令宿主（不应被识别为应用的主启动程序）
+pub fn is_uninstaller_exe(path: &str) -> bool {
+    let p = Path::new(path.trim().trim_matches('"'));
+    let Some(file_name) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "msiexec.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "rundll32.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    ) {
+        return true;
+    }
+
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower)
+        .to_lowercase();
+    stem.contains("unins")
+        || stem.contains("卸载")
+        || stem == "remove"
+        || stem.starts_with("remove_")
+        || stem.starts_with("remove-")
+        || stem.ends_with("_remove")
+        || stem.ends_with("-remove")
+}
+
+/// 从 Windows `DisplayIcon` 中提取去掉引号和图标索引后缀（如 `,0`）后的原始文件路径
+pub fn extract_icon_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
     let without_index = match trimmed.rsplit_once(',') {
         Some((left, right)) if right.trim().parse::<i32>().is_ok() => left.trim().trim_matches('"'),
         _ => trimmed,
     };
-    if without_index.to_lowercase().ends_with(".exe") {
+    if without_index.is_empty() {
+        None
+    } else {
         Some(without_index.to_string())
+    }
+}
+
+/// 清理 Windows `DisplayIcon` 中的图标索引后缀（例如 `C:\App\app.exe,0` -> `C:\App\app.exe`）
+///
+/// 若 `DisplayIcon` 指向的是卸载器（如 `Uninstall xxx.exe` / `unins000.exe`）或系统宿主，则返回 `None`，
+/// 防止将卸载程序误判为应用主启动入口。
+pub fn normalize_icon_executable(raw: &str) -> Option<String> {
+    let path = extract_icon_path(raw)?;
+    if path.to_lowercase().ends_with(".exe") && !is_uninstaller_exe(&path) {
+        Some(path)
     } else {
         None
     }
@@ -336,6 +386,20 @@ mod tests {
             Some(r"C:\Tools\Code.exe")
         );
         assert_eq!(normalize_icon_executable(r"C:\Tools\icon.ico"), None);
+        // 卸载程序绝不应被当作主启动入口
+        assert_eq!(
+            normalize_icon_executable(r#""C:\Apps\Live\Uninstall 抖音直播伴侣.exe",0"#),
+            None
+        );
+        assert_eq!(
+            normalize_icon_executable(r"C:\Apps\Demo\unins000.exe,0"),
+            None
+        );
+        assert_eq!(
+            normalize_icon_executable(r"C:\Windows\System32\msiexec.exe,0"),
+            None
+        );
+        assert!(is_uninstaller_exe(r"C:\Apps\Demo\卸载工具.exe"));
     }
 
     #[test]

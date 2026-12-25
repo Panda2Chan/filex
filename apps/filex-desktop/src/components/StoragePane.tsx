@@ -25,23 +25,44 @@ type KillerSubTab = 'caches' | 'duplicates' | 'largest';
 
 interface StoragePaneProps {
   overview: StorageOverview | null;
+  indexedRoots: string[];
   selectedIndex: number;
   indexing: boolean;
   onSelect: (index: number) => void;
   onDrillDown: (path: string) => void;
   onNavigateUp: () => void;
+  onSelectDisk: (mountPoint: string) => void;
   onReindexPath: (path: string) => void;
   onReveal: (path: string) => void;
   onMoveToTrash: (path: string) => Promise<void>;
 }
 
+function normalizePathKey(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith('\\\\?\\UNC\\')) {
+    s = `\\\\${s.slice(8)}`;
+  } else if (s.startsWith('\\\\?\\')) {
+    s = s.slice(4);
+  }
+  if (/^[a-zA-Z]:/.test(s)) {
+    s = s.replace(/\//g, '\\').toLowerCase();
+    while (s.length > 3 && s.endsWith('\\')) s = s.slice(0, -1);
+    if (s.length === 2 && s.endsWith(':')) s = `${s}\\`;
+    return s;
+  }
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
 export function StoragePane({
   overview,
+  indexedRoots,
   selectedIndex,
   indexing,
   onSelect,
   onDrillDown,
   onNavigateUp,
+  onSelectDisk,
   onReindexPath,
   onReveal,
   onMoveToTrash,
@@ -106,40 +127,45 @@ export function StoragePane({
     }
   };
 
+  const indexedRootKeys = new Set(indexedRoots.map(normalizePathKey));
+
   return (
-    <div className="flex flex-col flex-1 min-h-0">
+    <div className="flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* 顶部磁盘分区概览条 */}
       {overview && overview.disks.length > 0 && (
         <div className="px-4 py-2.5 border-b border-[#272B33] bg-[#16191E] shrink-0">
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setTab('explorer')}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   tab === 'explorer'
                     ? 'bg-[#252B36] text-[#E6EAF0]'
                     : 'text-[#8A94A6] hover:text-[#CBD5E1]'
                 }`}
               >
-                <LayoutGrid className="w-3 h-3 text-[#38BDF8]" />
+                <LayoutGrid className="w-3 h-3 text-[#38BDF8] shrink-0" />
                 目录树图 & 占比
               </button>
               <button
                 type="button"
                 onClick={() => setTab('killers')}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   tab === 'killers'
                     ? 'bg-[#252B36] text-[#E6EAF0]'
                     : 'text-[#8A94A6] hover:text-[#CBD5E1]'
                 }`}
               >
-                <Flame className="w-3 h-3 text-[#F59E0B]" />
+                <Flame className="w-3 h-3 text-[#F59E0B] shrink-0" />
                 空间杀手（缓存 / 重复 / 大文件）
               </button>
             </div>
 
-            <form onSubmit={handleSubmitRoot} className="flex items-center gap-1.5">
+            <form
+              onSubmit={handleSubmitRoot}
+              className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[280px]"
+            >
               <input
                 type="text"
                 autoComplete="off"
@@ -149,12 +175,12 @@ export function StoragePane({
                 value={customRoot}
                 onChange={(e) => setCustomRoot(e.target.value)}
                 placeholder="输入盘符或目录重建索引（如 C:\）"
-                className="w-56 px-2.5 py-1 text-[11px] rounded bg-[#14161A] border border-[#272B33] text-[#E6EAF0] placeholder:text-[#5F697A] focus:outline-none focus:border-[#38BDF8]"
+                className="flex-1 min-w-[140px] px-2.5 py-1 text-[11px] rounded bg-[#14161A] border border-[#272B33] text-[#E6EAF0] placeholder:text-[#5F697A] focus:outline-none focus:border-[#38BDF8]"
               />
               <button
                 type="submit"
                 disabled={indexing}
-                className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] bg-[#21252D] text-[#E6EAF0] border border-[#2D323C] hover:border-[#38BDF8]/60 cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] bg-[#21252D] text-[#E6EAF0] border border-[#2D323C] hover:border-[#38BDF8]/60 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
               >
                 <RefreshCw className={`w-3 h-3 ${indexing ? 'animate-spin' : ''}`} />
                 扫描
@@ -166,13 +192,22 @@ export function StoragePane({
             {overview.disks.slice(0, 6).map((disk) => {
               const ratio = disk.total_bytes > 0 ? disk.used_bytes / disk.total_bytes : 0;
               const isHigh = ratio > 0.85;
+              const isIndexed = indexedRootKeys.has(normalizePathKey(disk.mount_point));
               return (
                 <button
                   key={disk.mount_point}
                   type="button"
-                  onClick={() => onReindexPath(disk.mount_point)}
-                  title={`点击扫描 ${disk.mount_point}`}
-                  className="text-left px-2.5 py-1.5 rounded bg-[#1B1E24] border border-[#272B33] hover:border-[#38BDF8]/60 transition-colors cursor-pointer"
+                  onClick={() => onSelectDisk(disk.mount_point)}
+                  title={
+                    isIndexed
+                      ? `已索引 ${disk.mount_point}，点击直接查看目录占比`
+                      : `点击将 ${disk.mount_point} 加入索引并查看占比`
+                  }
+                  className={`text-left px-2.5 py-1.5 rounded bg-[#1B1E24] border transition-colors cursor-pointer ${
+                    isIndexed
+                      ? 'border-[#38BDF8]/40 hover:border-[#38BDF8]/80'
+                      : 'border-[#272B33] hover:border-[#38BDF8]/60'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -182,7 +217,7 @@ export function StoragePane({
                       </span>
                     </div>
                     <span className="text-[10px] text-[#7A8599] font-mono shrink-0">
-                      {disk.file_system}
+                      {isIndexed ? `已索引 · ${disk.file_system}` : disk.file_system}
                     </span>
                   </div>
                   <div className="mt-1.5 h-1.5 w-full rounded-full bg-[#272B33] overflow-hidden">
@@ -381,8 +416,8 @@ export function StoragePane({
       ) : (
         /* 隐形空间杀手视图：缓存黑洞 + SHA-256 重复大文件 + Top 单文件 */
         <div className="flex flex-col flex-1 min-h-0">
-          <div className="flex items-center justify-between px-4 py-2 border-b border-[#272B33] bg-[#14161A] shrink-0">
-            <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#272B33] bg-[#14161A] shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setKillerTab('caches')}

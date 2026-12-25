@@ -109,20 +109,25 @@ export function SearchPane({
   const totalItems = commands.length + hits.length;
 
   return (
-    <div className="flex flex-1 min-h-0">
+    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* 左侧统一键盘焦点列表（快捷直达 + 文件结果无缝衔接） */}
-      <div className="flex flex-col flex-1 min-w-0 border-r border-[#272B33]">
-        <div className="flex items-center gap-1.5 px-3.5 py-2 border-b border-[#272B33]/80 bg-[#14161A] shrink-0">
-          <span className="text-[11px] text-[#8A94A6] mr-1">快捷筛选</span>
+      <div className="flex flex-col flex-1 min-w-0 overflow-hidden border-r border-[#272B33]">
+        <div className="flex items-center flex-wrap gap-1.5 px-3.5 py-1.5 border-b border-[#272B33]/80 bg-[#14161A] shrink-0">
+          <span className="text-[11px] text-[#8A94A6] mr-0.5 whitespace-nowrap shrink-0">
+            快捷筛选
+          </span>
           {SYNTAX_HINTS.map((item) => (
             <button
               key={item.token}
               type="button"
               onClick={() => onInsertSyntax(item.token)}
-              className="px-2 py-0.5 text-[11px] rounded bg-[#1B1E24] text-[#B6C0D0] border border-[#272B33] hover:border-[#38BDF8]/60 hover:text-[#E6EAF0] transition-colors cursor-pointer"
+              title={`${item.label} (${item.token})`}
+              className="px-2 py-0.5 text-[11px] rounded bg-[#1B1E24] text-[#B6C0D0] border border-[#272B33] hover:border-[#38BDF8]/60 hover:text-[#E6EAF0] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               {item.label}
-              <span className="ml-1 text-[#687385] font-mono">{item.token}</span>
+              <span className="hidden min-[880px]:inline ml-1 text-[#687385] font-mono">
+                {item.token}
+              </span>
             </button>
           ))}
         </div>
@@ -244,7 +249,7 @@ export function SearchPane({
                         </p>
                       </div>
 
-                      <div className="shrink-0 w-24 text-right">
+                      <div className="shrink-0 w-20 min-[820px]:w-24 text-right">
                         <div className="text-[12px] font-medium text-[#CBD5E1] tabular-nums">
                           {formatBytes(hit.size)}
                         </div>
@@ -264,10 +269,10 @@ export function SearchPane({
         </div>
       </div>
 
-      {/* 右侧精密详情检查器（集成实时图片 / 代码 / 文本内容预览） */}
-      <aside className="w-[330px] shrink-0 bg-[#181B20] flex flex-col min-h-0">
+      {/* 右侧精密详情检查器（响应式自适应宽度，避免窄窗口下右侧内容被裁切） */}
+      <aside className="w-[clamp(230px,33%,330px)] shrink-0 min-w-0 bg-[#181B20] flex flex-col min-h-0 overflow-hidden">
         {activeCommand ? (
-          <div className="flex flex-col h-full p-4">
+          <div className="flex flex-col h-full p-3.5 overflow-y-auto">
             <div className="flex items-start gap-2.5 pb-3.5 border-b border-[#272B33]">
               <div className="p-2 rounded-md bg-[#21252D] border border-[#2D323C] shrink-0">
                 {activeCommand.action_kind === 'inspect_app' ? (
@@ -276,11 +281,11 @@ export function SearchPane({
                   <Sparkles className="w-5 h-5 text-[#38BDF8]" />
                 )}
               </div>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h2 className="text-sm font-semibold text-[#E6EAF0] break-all leading-snug">
                   {activeCommand.title}
                 </h2>
-                <p className="text-[11px] text-[#8A94A6] mt-1">
+                <p className="text-[11px] text-[#8A94A6] mt-1 break-words">
                   {activeCommand.badge} · {activeCommand.provider}
                 </p>
               </div>
@@ -299,17 +304,19 @@ export function SearchPane({
               <button
                 type="button"
                 onClick={() => onExecuteCommand(activeCommand, false)}
-                className="w-full flex items-center justify-between px-3 py-2 rounded bg-[#38BDF8] text-[#0E1319] font-medium text-xs hover:bg-[#56C8FA] transition-colors cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded bg-[#38BDF8] text-[#0E1319] font-medium text-xs hover:bg-[#56C8FA] transition-colors cursor-pointer min-w-0"
               >
-                <span className="flex items-center gap-2">
-                  <Play className="w-3.5 h-3.5" />
-                  {activeCommand.action_kind === 'inspect_app'
-                    ? '启动应用'
-                    : activeCommand.action_kind === 'copy_text'
-                      ? '复制计算结果'
-                      : '执行指令'}
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  <Play className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {activeCommand.action_kind === 'inspect_app'
+                      ? '启动应用'
+                      : activeCommand.action_kind === 'copy_text'
+                        ? '复制计算结果'
+                        : '执行指令'}
+                  </span>
                 </span>
-                <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-[#0E1319]/15 font-mono">
+                <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-[#0E1319]/15 font-mono shrink-0">
                   Enter
                 </kbd>
               </button>
@@ -318,13 +325,13 @@ export function SearchPane({
                 <button
                   type="button"
                   onClick={() => onExecuteCommand(activeCommand, true)}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#38BDF8]/60 transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#38BDF8]/60 transition-colors cursor-pointer min-w-0"
                 >
-                  <span className="flex items-center gap-2">
-                    <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
-                    解剖应用关键文件
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                    <span className="truncate">解剖应用关键文件</span>
                   </span>
-                  <kbd className="text-[10px] text-[#8A94A6] font-mono">Tab</kbd>
+                  <kbd className="text-[10px] text-[#8A94A6] font-mono shrink-0">Tab</kbd>
                 </button>
               )}
 
@@ -332,13 +339,13 @@ export function SearchPane({
                 <button
                   type="button"
                   onClick={() => onCopy(activeCommand.copy_text!)}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded bg-[#1B1E24] text-[#B6C0D0] text-xs border border-[#272B33] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded bg-[#1B1E24] text-[#B6C0D0] text-xs border border-[#272B33] hover:text-[#E6EAF0] transition-colors cursor-pointer min-w-0"
                 >
-                  <span className="flex items-center gap-2">
-                    <Copy className="w-3.5 h-3.5 text-[#8A94A6]" />
-                    复制路径 / 文本
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Copy className="w-3.5 h-3.5 text-[#8A94A6] shrink-0" />
+                    <span className="truncate">复制路径 / 文本</span>
                   </span>
-                  <kbd className="text-[10px] text-[#687385] font-mono">Ctrl+Shift+C</kbd>
+                  <kbd className="text-[10px] text-[#687385] font-mono shrink-0">Ctrl+Shift+C</kbd>
                 </button>
               )}
             </div>
@@ -353,11 +360,11 @@ export function SearchPane({
                   <File className="w-4 h-4 text-[#CBD5E1]" />
                 )}
               </div>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h2 className="text-[13px] font-semibold text-[#E6EAF0] break-all leading-snug">
                   {activeHit.name}
                 </h2>
-                <p className="text-[11px] text-[#8A94A6] mt-0.5 tabular-nums">
+                <p className="text-[11px] text-[#8A94A6] mt-0.5 tabular-nums break-words">
                   {formatBytes(activeHit.size)} · 占 {formatPercent(activeHit.parent_size_ratio)}
                   {activeHit.kind === 'directory'
                     ? ` · ${activeHit.descendant_count.toLocaleString()} 项`
@@ -422,13 +429,15 @@ export function SearchPane({
               <button
                 type="button"
                 onClick={() => onOpen(activeHit.path)}
-                className="w-full flex items-center justify-between px-3 py-2 rounded bg-[#38BDF8] text-[#0E1319] font-medium text-xs hover:bg-[#56C8FA] transition-colors cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded bg-[#38BDF8] text-[#0E1319] font-medium text-xs hover:bg-[#56C8FA] transition-colors cursor-pointer min-w-0"
               >
-                <span className="flex items-center gap-2">
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  打开{activeHit.kind === 'directory' ? '文件夹' : '文件'}
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    打开{activeHit.kind === 'directory' ? '文件夹' : '文件'}
+                  </span>
                 </span>
-                <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-[#0E1319]/15 font-mono">
+                <kbd className="text-[10px] px-1.5 py-0.5 rounded bg-[#0E1319]/15 font-mono shrink-0">
                   Enter
                 </kbd>
               </button>
@@ -437,38 +446,38 @@ export function SearchPane({
                 <button
                   type="button"
                   onClick={() => onInspectDir(activeHit.path)}
-                  className="w-full flex items-center justify-between px-3 py-1.5 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#38BDF8]/60 transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#38BDF8]/60 transition-colors cursor-pointer min-w-0"
                 >
-                  <span className="flex items-center gap-2">
-                    <HardDrive className="w-3.5 h-3.5 text-[#38BDF8]" />
-                    钻取查看目录空间
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <HardDrive className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                    <span className="truncate">钻取查看目录空间</span>
                   </span>
-                  <kbd className="text-[10px] text-[#8A94A6] font-mono">Tab</kbd>
+                  <kbd className="text-[10px] text-[#8A94A6] font-mono shrink-0">Tab</kbd>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => onReveal(activeHit.path)}
-                  className="w-full flex items-center justify-between px-3 py-1.5 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#3E4654] transition-colors cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-[#21252D] text-[#E6EAF0] text-xs border border-[#2D323C] hover:border-[#3E4654] transition-colors cursor-pointer min-w-0"
                 >
-                  <span className="flex items-center gap-2">
-                    <FolderOpen className="w-3.5 h-3.5 text-[#8A94A6]" />
-                    在文件夹中定位
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <FolderOpen className="w-3.5 h-3.5 text-[#8A94A6] shrink-0" />
+                    <span className="truncate">在文件夹中定位</span>
                   </span>
-                  <kbd className="text-[10px] text-[#8A94A6] font-mono">Tab</kbd>
+                  <kbd className="text-[10px] text-[#8A94A6] font-mono shrink-0">Tab</kbd>
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => onCopy(activeHit.path)}
-                className="w-full flex items-center justify-between px-3 py-1.5 rounded bg-[#1B1E24] text-[#B6C0D0] text-xs border border-[#272B33] hover:text-[#E6EAF0] hover:border-[#383F4B] transition-colors cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded bg-[#1B1E24] text-[#B6C0D0] text-xs border border-[#272B33] hover:text-[#E6EAF0] hover:border-[#383F4B] transition-colors cursor-pointer min-w-0"
               >
-                <span className="flex items-center gap-2">
-                  <Copy className="w-3.5 h-3.5 text-[#8A94A6]" />
-                  复制完整路径
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  <Copy className="w-3.5 h-3.5 text-[#8A94A6] shrink-0" />
+                  <span className="truncate">复制完整路径</span>
                 </span>
-                <kbd className="text-[10px] text-[#687385] font-mono">Ctrl+Shift+C</kbd>
+                <kbd className="text-[10px] text-[#687385] font-mono shrink-0">Ctrl+Shift+C</kbd>
               </button>
             </div>
           </div>

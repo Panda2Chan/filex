@@ -27,7 +27,10 @@ impl IncrementalWatcher {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         let roots: Vec<PathBuf> = roots
             .into_iter()
-            .map(|r| std::fs::canonicalize(&r).unwrap_or(r))
+            .map(|r| {
+                let canonical = std::fs::canonicalize(&r).unwrap_or(r);
+                crate::scanner::strip_windows_verbatim_prefix(canonical)
+            })
             .collect();
 
         #[cfg(windows)]

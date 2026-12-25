@@ -144,9 +144,9 @@ export function AppsPane({
   const dataFiles = active ? active.key_files.filter((k) => k.role === 'data_dir') : [];
 
   return (
-    <div className="flex flex-1 min-h-0">
+    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
       {/* 左侧应用筛选与列表 */}
-      <div className="w-[340px] shrink-0 flex flex-col border-r border-[#272B33]">
+      <div className="w-[clamp(220px,35%,340px)] shrink-0 min-w-0 flex flex-col border-r border-[#272B33]">
         <div className="px-3 py-2 border-b border-[#272B33]/80 space-y-2 bg-[#14161A]">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] text-[#8A94A6] tabular-nums">
@@ -182,7 +182,7 @@ export function AppsPane({
             </div>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center flex-wrap gap-1">
             {(
               [
                 ['all', '全部'],
@@ -271,8 +271,8 @@ export function AppsPane({
         {active ? (
           <div className="space-y-4">
             {/* 身份头 + 核心操作栏 */}
-            <div className="pb-3.5 border-b border-[#272B33] flex items-start justify-between gap-3">
-              <div className="min-w-0">
+            <div className="pb-3.5 border-b border-[#272B33] flex flex-wrap items-start justify-between gap-2.5">
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <h2 className="text-base font-semibold text-[#E6EAF0] truncate">{active.name}</h2>
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#21252D] border border-[#2D323C] text-[#94A3B8] shrink-0">

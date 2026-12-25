@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use frecency::FrecencyStore;
-pub use scanner::{ParallelWalkScanner, SmartScanner, VolumeScanner};
+pub use scanner::{
+    strip_windows_verbatim_prefix, ParallelWalkScanner, SmartScanner, VolumeScanner,
+};
 pub use search::{parse_query, ParsedQuery, SizeConstraint};
 pub use space_killers::analyze_space_killers;
 pub use storage::{inspect_storage, list_disk_volumes};

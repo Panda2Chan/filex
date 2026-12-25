@@ -3,7 +3,7 @@
 //! 无需初始化 COM STA 线程，全平台均可直接编译与单元测试，用于从 Windows 开始菜单和桌面
 //! 快捷方式中精准提取真实主启动 `.exe` 路径、命令行参数与工作目录。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const HEADER_SIZE: u32 = 0x0000_004C;
 /// ShellLink CLSID: {00021401-0000-0000-C000-000000000046}
@@ -36,7 +36,50 @@ pub struct ParsedShortcut {
 /// 从磁盘文件读取并解析 `.lnk`
 pub fn parse_lnk_file(path: &Path) -> Option<ParsedShortcut> {
     let bytes = std::fs::read(path).ok()?;
-    parse_lnk_bytes(&bytes)
+    let mut parsed = parse_lnk_bytes(&bytes)?;
+
+    if let Some(ref target) = parsed.target_path {
+        if target.contains('%') {
+            parsed.target_path = Some(expand_env_vars(target));
+        }
+    }
+
+    // 回退 1：若 LinkInfo 缺失或目标路径不存在（如非中文系统编码受损），尝试通过 Unicode 相对路径解析
+    let target_missing = parsed
+        .target_path
+        .as_deref()
+        .map(|t| !Path::new(t).exists())
+        .unwrap_or(true);
+    if target_missing {
+        if let (Some(lnk_dir), Some(rel)) = (path.parent(), parsed.relative_path.as_deref()) {
+            let candidate = lnk_dir.join(rel);
+            if candidate.exists() {
+                let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                parsed.target_path = Some(strip_verbatim_prefix(resolved));
+            }
+        }
+    }
+
+    // 回退 2：若仍不存在，但 WorkingDir（UTF-16LE）+ 目标文件名真实存在，则恢复完整 Unicode 路径
+    let target_still_missing = parsed
+        .target_path
+        .as_deref()
+        .map(|t| !Path::new(t).exists())
+        .unwrap_or(true);
+    if target_still_missing {
+        if let (Some(wdir), Some(old_target)) =
+            (parsed.working_dir.as_deref(), parsed.target_path.as_deref())
+        {
+            if let Some(fname) = Path::new(old_target).file_name() {
+                let candidate = Path::new(wdir).join(fname);
+                if candidate.exists() {
+                    parsed.target_path = Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    Some(parsed)
 }
 
 /// 从原始字节流解析 `.lnk` 文件
@@ -104,10 +147,22 @@ pub fn parse_lnk_bytes(data: &[u8]) -> Option<ParsedShortcut> {
         cursor = next;
     }
     if (flags & FLAG_HAS_ICON_LOCATION) != 0 {
-        if let Some((val, _)) = read_string_data(data, cursor, is_unicode) {
+        if let Some((val, next)) = read_string_data(data, cursor, is_unicode) {
             if !val.trim().is_empty() {
                 out.icon_location = Some(val);
             }
+            cursor = next;
+        }
+    }
+
+    // 4. 解析可选的 ExtraData（如 EnvironmentVariableDataBlock 0xA0000001 中的 Unicode 目标路径）
+    if let Some(env_target) = parse_extra_data_env_target(data, cursor) {
+        let replace_current = match out.target_path.as_deref() {
+            None => true,
+            Some(cur) => cur.contains('\u{FFFD}') || cur.contains('?'),
+        };
+        if replace_current {
+            out.target_path = Some(env_target);
         }
     }
 
@@ -184,13 +239,138 @@ fn read_string_data(data: &[u8], offset: usize, is_unicode: bool) -> Option<(Str
     } else {
         let end = start.checked_add(count)?;
         let slice = data.get(start..end)?;
-        Some((String::from_utf8_lossy(slice).into_owned(), end))
+        Some((decode_ansi_bytes(slice), end))
     }
+}
+
+fn parse_extra_data_env_target(data: &[u8], mut cursor: usize) -> Option<String> {
+    while cursor + 4 <= data.len() {
+        let block_size = read_u32_le(data, cursor)? as usize;
+        if block_size < 4 {
+            break;
+        }
+        let end = cursor.checked_add(block_size)?;
+        if end > data.len() {
+            break;
+        }
+        // EnvironmentVariableDataBlock: BlockSize >= 0x0314 (788), Signature = 0xA0000001
+        if block_size >= 788 {
+            if let Some(sig) = read_u32_le(data, cursor + 4) {
+                if sig == 0xA000_0001 {
+                    let unicode_target = read_utf16_cstr(&data[cursor + 268..cursor + 788]);
+                    let trimmed_u = unicode_target.trim();
+                    if !trimmed_u.is_empty() {
+                        return Some(trimmed_u.to_string());
+                    }
+                    let ansi_target = read_ansi_cstr(&data[cursor + 8..cursor + 268]);
+                    let trimmed_a = ansi_target.trim();
+                    if !trimmed_a.is_empty() {
+                        return Some(trimmed_a.to_string());
+                    }
+                }
+            }
+        }
+        cursor = end;
+    }
+    None
 }
 
 fn read_ansi_cstr(slice: &[u8]) -> String {
     let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..len]).into_owned()
+    decode_ansi_bytes(&slice[..len])
+}
+
+/// 按 Windows 系统 ANSI 代码页（简体中文环境为 GBK/CP936）解码 `.lnk` 中的 ANSI 字节串，
+/// 彻底修复直接按 UTF-8 解码导致的中文目录乱码（如 `英雄联盟` -> `Ӣ`）
+fn decode_ansi_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(decoded) =
+            decode_windows_codepage(bytes, windows::Win32::Globalization::CP_ACP)
+        {
+            return decoded;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let wide_len = MultiByteToWideChar(
+            code_page,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            None,
+        );
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = MultiByteToWideChar(
+            code_page,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        );
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    }
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn read_utf16_cstr(slice: &[u8]) -> String {
@@ -276,5 +456,41 @@ mod tests {
     #[test]
     fn rejects_invalid_header() {
         assert_eq!(parse_lnk_bytes(b"not a valid lnk file"), None);
+    }
+
+    #[test]
+    fn parses_environment_variable_data_block_unicode_target() {
+        let mut buf = vec![0u8; HEADER_SIZE as usize];
+        buf[0..4].copy_from_slice(&HEADER_SIZE.to_le_bytes());
+        buf[4..20].copy_from_slice(&SHELL_LINK_CLSID);
+        buf[20..24].copy_from_slice(&FLAG_IS_UNICODE.to_le_bytes());
+
+        // EnvironmentVariableDataBlock (788 bytes, signature 0xA0000001)
+        let mut block = vec![0u8; 788];
+        block[0..4].copy_from_slice(&788u32.to_le_bytes());
+        block[4..8].copy_from_slice(&0xA000_0001u32.to_le_bytes());
+        let target = r"D:\WeGameApps\英雄联盟\WeGameLauncher\launcher.exe";
+        for (idx, u) in target.encode_utf16().enumerate() {
+            let off = 268 + idx * 2;
+            block[off..off + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf.extend_from_slice(&block);
+        // Terminal block
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let parsed = parse_lnk_bytes(&buf).unwrap();
+        assert_eq!(parsed.target_path.as_deref(), Some(target));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_gbk_chinese_path_bytes_on_windows() {
+        // "英雄联盟" 的 GBK (CP936) 编码字节：若误按 UTF-8 解码会产生 "Ӣ"
+        let gbk_bytes: &[u8] = &[
+            b'D', b':', b'\\', 0xD3, 0xA2, 0xD0, 0xDB, 0xC1, 0xAA, 0xC3, 0xCB, b'\\', b'a', b'.',
+            b'e', b'x', b'e',
+        ];
+        let decoded = decode_windows_codepage(gbk_bytes, 936).unwrap();
+        assert_eq!(decoded, r"D:\英雄联盟\a.exe");
     }
 }

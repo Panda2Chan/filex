@@ -4,7 +4,7 @@ pub mod ntfs_win;
 
 use std::path::PathBuf;
 
-pub use fallback::ParallelWalkScanner;
+pub use fallback::{strip_windows_verbatim_prefix, ParallelWalkScanner};
 #[cfg(windows)]
 pub use ntfs_win::NtfsMftScanner;
 

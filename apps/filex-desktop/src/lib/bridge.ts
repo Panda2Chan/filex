@@ -143,6 +143,8 @@ export const filexApi = {
         pinned: false,
         auto_hide_on_blur: true,
         active_shortcut: 'Option+Space',
+        active_shortcut_preset: 'alt+space',
+        indexing_initial: false,
         indexing_deep: false,
         app_version: '0.1.2',
       };

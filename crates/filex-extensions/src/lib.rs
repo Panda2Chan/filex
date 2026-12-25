@@ -5,7 +5,9 @@
 
 pub mod calculator;
 
-use filex_protocol::{format_bytes, ActionKind, CommandItem, InstalledApp};
+use std::path::Path;
+
+use filex_protocol::{format_bytes, ActionKind, AppKeyFileRole, CommandItem, InstalledApp};
 
 /// 传递给各个 Provider 的只读查询上下文
 pub struct CommandContext<'a> {
@@ -176,10 +178,26 @@ impl CommandProvider for AppQuickMatchProvider {
             return Vec::new();
         }
 
-        let mut scored: Vec<(u32, &InstalledApp)> = ctx
+        let mut scored: Vec<(u32, &InstalledApp, Option<&str>)> = ctx
             .apps
             .iter()
             .filter_map(|app| {
+                // 若存在 key_files 且既无有效主程序、也无有效快捷方式或安装目录，则跳过已卸载残留项
+                if !app.key_files.is_empty() {
+                    let has_any_valid_entry = app.key_files.iter().any(|k| {
+                        k.exists
+                            && matches!(
+                                k.role,
+                                AppKeyFileRole::Executable
+                                    | AppKeyFileRole::Shortcut
+                                    | AppKeyFileRole::InstallDir
+                            )
+                    });
+                    if !has_any_valid_entry {
+                        return None;
+                    }
+                }
+
                 let name_lower = app.name.to_lowercase();
                 let base = if name_lower == q {
                     1050
@@ -190,17 +208,22 @@ impl CommandProvider for AppQuickMatchProvider {
                 } else {
                     return None;
                 };
+
+                let launch_target = resolve_safe_launch_target(app);
+                // 过滤掉既不能直达启动也没有可检视安装目录的无效条目
+                if launch_target.is_none() && app.install_location.is_none() {
+                    return None;
+                }
+
+                let launch_bonus = if launch_target.is_some() { 20 } else { 0 };
                 let boost = ctx
                     .frecency_boost
                     .map(|f| {
-                        let key = app
-                            .executable_path
-                            .as_deref()
-                            .unwrap_or(&app.name);
+                        let key = launch_target.unwrap_or(&app.name);
                         f(key, &q)
                     })
                     .unwrap_or(0);
-                Some((base + boost, app))
+                Some((base + launch_bonus + boost, app, launch_target))
             })
             .collect();
 
@@ -209,15 +232,12 @@ impl CommandProvider for AppQuickMatchProvider {
         scored
             .into_iter()
             .take(2)
-            .map(|(score, app)| {
+            .map(|(score, app, launch_target)| {
                 let size_part = app
                     .install_size
                     .map(|s| format!(" · {}", format_bytes(s)))
                     .unwrap_or_default();
-                let exe_hint = app
-                    .executable_path
-                    .as_deref()
-                    .unwrap_or("查看主程序与卸载入口");
+                let exe_hint = launch_target.unwrap_or("查看主程序与卸载入口");
                 CommandItem {
                     id: format!("app-quick:{}", app.id),
                     provider: self.id().into(),
@@ -226,12 +246,66 @@ impl CommandProvider for AppQuickMatchProvider {
                     badge: "应用直达".into(),
                     action_kind: ActionKind::InspectApp,
                     action_target: app.name.clone(),
-                    copy_text: app.executable_path.clone(),
+                    copy_text: launch_target.map(str::to_string),
                     score,
                 }
             })
             .collect()
     }
+}
+
+fn is_uninstaller_or_system_exe(path: &str) -> bool {
+    let p = Path::new(path.trim().trim_matches('"'));
+    let Some(file_name) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "msiexec.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "rundll32.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    ) {
+        return true;
+    }
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower)
+        .to_lowercase();
+    stem.contains("unins")
+        || stem.contains("卸载")
+        || stem == "remove"
+        || stem.starts_with("remove_")
+        || stem.starts_with("remove-")
+        || stem.ends_with("_remove")
+        || stem.ends_with("-remove")
+}
+
+fn resolve_safe_launch_target(app: &InstalledApp) -> Option<&str> {
+    if let Some(exe) = app.executable_path.as_deref() {
+        if !is_uninstaller_or_system_exe(exe) {
+            let marked_missing = app
+                .key_files
+                .iter()
+                .any(|k| k.role == AppKeyFileRole::Executable && k.path == exe && !k.exists);
+            if !marked_missing {
+                return Some(exe);
+            }
+        }
+    }
+    app.key_files
+        .iter()
+        .find(|k| {
+            k.exists
+                && matches!(k.role, AppKeyFileRole::Executable | AppKeyFileRole::Shortcut)
+                && !is_uninstaller_or_system_exe(&k.path)
+        })
+        .map(|k| k.path.as_str())
 }
 
 #[cfg(test)]
@@ -275,5 +349,52 @@ mod tests {
         let app_hits = reg.query("visual", &ctx, 4);
         assert_eq!(app_hits[0].action_kind, ActionKind::InspectApp);
         assert_eq!(app_hits[0].title, "Visual Studio Code");
+    }
+
+    #[test]
+    fn quick_match_skips_uninstaller_and_ghost_apps() {
+        use filex_protocol::AppKeyFile;
+
+        let reg = ExtensionRegistry::with_builtins();
+        let apps = vec![InstalledApp {
+            id: "registry:ghost".into(),
+            name: "抖音直播伴侣".into(),
+            publisher: Some("ByteDance".into()),
+            version: None,
+            install_date: None,
+            install_location: Some(r"C:\Apps\LiveCompanion".into()),
+            executable_path: Some(r"C:\Apps\LiveCompanion\uninstall.exe".into()),
+            uninstall_command: Some(r"C:\Apps\LiveCompanion\uninstall.exe".into()),
+            quiet_uninstall_command: None,
+            uninstaller_path: Some(r"C:\Apps\LiveCompanion\uninstall.exe".into()),
+            registry_key_path: None,
+            install_size: None,
+            is_portable: false,
+            has_uninstaller: true,
+            source: "registry-hkcu".into(),
+            key_files: vec![
+                AppKeyFile {
+                    role: AppKeyFileRole::Executable,
+                    label: "主启动程序".into(),
+                    path: r"C:\Apps\LiveCompanion\uninstall.exe".into(),
+                    size: None,
+                    exists: false,
+                    command_args: None,
+                },
+                AppKeyFile {
+                    role: AppKeyFileRole::InstallDir,
+                    label: "安装目录".into(),
+                    path: r"C:\Apps\LiveCompanion".into(),
+                    size: None,
+                    exists: false,
+                    command_args: None,
+                },
+            ],
+        }];
+        let ctx = CommandContext {
+            apps: &apps,
+            frecency_boost: None,
+        };
+        assert!(reg.query("抖音", &ctx, 4).is_empty());
     }
 }

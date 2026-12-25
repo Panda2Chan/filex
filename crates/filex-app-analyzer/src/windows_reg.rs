@@ -22,7 +22,10 @@ use windows::Win32::System::Registry::{
 };
 
 use crate::lnk_parser::parse_lnk_file;
-use crate::{format_install_date, normalize_icon_executable, split_command_line};
+use crate::{
+    extract_icon_path, format_install_date, is_uninstaller_exe, normalize_icon_executable,
+    split_command_line,
+};
 
 const UNINSTALL_PATHS: &[(HKEY, &str, &str)] = &[
     (
@@ -97,6 +100,9 @@ pub fn scan_windows_apps() -> Vec<InstalledApp> {
     // 2. 扫描开始菜单 .lnk 快捷方式：补齐注册表应用缺失的主启动 exe，并纳入便携版软件
     merge_start_menu_shortcuts(&mut apps, &mut seen_names);
 
+    // 2.5 剔除已卸载但遗留在注册表中的孤立死项（安装目录、主程序、卸载器均已不存在）
+    apps.retain(|app| !is_ghost_uninstalled_entry(app));
+
     // 3. 扫描 UWP / MSIX 应用（HKCU AppModel Repository）
     append_uwp_msix_apps(&mut apps, &mut seen_names);
 
@@ -140,12 +146,29 @@ fn merge_start_menu_shortcuts(apps: &mut Vec<InstalledApp>, seen_names: &mut Has
             let Some(target) = parsed.target_path else {
                 return;
             };
-            if !target.to_lowercase().ends_with(".exe") {
+            if !target.to_lowercase().ends_with(".exe") || is_uninstaller_exe(&target) {
+                return;
+            }
+            // 跳过目标已失效的断链快捷方式（常见于已卸载软件的残留 .lnk）
+            if !Path::new(&target).exists() {
                 return;
             }
 
-            // 尝试与已有注册表应用匹配，反哺主 exe 与快捷方式路径
-            if let Some(&idx) = name_to_idx.get(&stem_lower) {
+            // 尝试与已有注册表应用匹配（先按名称，再按安装目录匹配），反哺主 exe 与快捷方式路径
+            let matched_idx = name_to_idx.get(&stem_lower).copied().or_else(|| {
+                let target_parent = Path::new(&target)
+                    .parent()
+                    .map(|p| normalize_win_dir_key(&p.to_string_lossy()))?;
+                apps.iter().position(|a| {
+                    a.executable_path.is_none()
+                        && a.install_location
+                            .as_deref()
+                            .map(|loc| normalize_win_dir_key(loc) == target_parent)
+                            .unwrap_or(false)
+                })
+            });
+
+            if let Some(idx) = matched_idx {
                 let app = &mut apps[idx];
                 if app.executable_path.is_none() {
                     app.executable_path = Some(target.clone());
@@ -395,12 +418,14 @@ fn parse_uninstall_entry(
     let version = read_reg_string(key, "DisplayVersion").filter(|s| !s.trim().is_empty());
     let install_date = read_reg_string(key, "InstallDate").and_then(|d| format_install_date(&d));
     let mut install_location = read_reg_string(key, "InstallLocation")
-        .map(|s| s.trim().trim_matches('"').to_string())
+        .map(|s| expand_windows_env_vars(s.trim().trim_matches('"')))
         .filter(|s| !s.is_empty());
-    let display_icon = read_reg_string(key, "DisplayIcon");
-    let quiet_uninstall_command =
-        read_reg_string(key, "QuietUninstallString").filter(|s| !s.trim().is_empty());
+    let display_icon = read_reg_string(key, "DisplayIcon").map(|s| expand_windows_env_vars(&s));
+    let quiet_uninstall_command = read_reg_string(key, "QuietUninstallString")
+        .map(|s| expand_windows_env_vars(&s))
+        .filter(|s| !s.trim().is_empty());
     let uninstall_command = read_reg_string(key, "UninstallString")
+        .map(|s| expand_windows_env_vars(&s))
         .filter(|s| !s.trim().is_empty())
         .or_else(|| quiet_uninstall_command.clone());
     let hive_prefix = if source == "registry-hkcu" {
@@ -414,13 +439,28 @@ fn parse_uninstall_entry(
 
     let mut executable_path = display_icon
         .as_deref()
-        .and_then(normalize_icon_executable);
+        .and_then(normalize_icon_executable)
+        .filter(|exe| Path::new(exe).exists());
 
+    // 若 InstallLocation 缺失，尝试从 DisplayIcon（哪怕是 .ico 或卸载器）反推安装目录
     if install_location.is_none() {
-        if let Some(ref exe) = executable_path {
-            install_location = Path::new(exe)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned());
+        let icon_parent = executable_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent().map(|d| d.to_string_lossy().into_owned()))
+            .or_else(|| {
+                display_icon
+                    .as_deref()
+                    .and_then(extract_icon_path)
+                    .and_then(|p| {
+                        Path::new(&p)
+                            .parent()
+                            .map(|d| d.to_string_lossy().into_owned())
+                    })
+            });
+        if let Some(dir) = icon_parent {
+            if !is_windows_system_dir(&dir) {
+                install_location = Some(dir);
+            }
         }
     }
 
@@ -435,12 +475,18 @@ fn parse_uninstall_entry(
         }
     }
 
+    if let (Some(ref exe), Some(ref uninst)) = (&executable_path, &uninstaller_path) {
+        if exe.eq_ignore_ascii_case(uninst) {
+            executable_path = None;
+        }
+    }
+
     if let Some(ref dir) = install_location {
         let dir_path = Path::new(dir);
-        if executable_path.is_none() {
+        if executable_path.is_none() && dir_path.is_dir() {
             executable_path = find_primary_exe(dir_path, &name);
         }
-        if uninstaller_path.is_none() {
+        if uninstaller_path.is_none() && dir_path.is_dir() {
             uninstaller_path = find_uninstaller_exe(dir_path);
         }
     }
@@ -544,7 +590,8 @@ fn find_primary_exe(install_dir: &Path, app_name: &str) -> Option<String> {
             .to_lowercase();
 
         // 跳过卸载、升级、崩溃上报等辅助 exe
-        if stem.contains("unins")
+        if is_uninstaller_exe(&path.to_string_lossy())
+            || stem.contains("unins")
             || stem.contains("setup")
             || stem.contains("update")
             || stem.contains("crash")
@@ -699,4 +746,107 @@ fn read_reg_dword(key: HKEY, value_name: &str) -> Option<u32> {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn normalize_win_dir_key(path: &str) -> String {
+    let mut s = path.trim().replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn is_windows_system_dir(dir: &str) -> bool {
+    let norm = normalize_win_dir_key(dir);
+    norm.ends_with(r"\windows")
+        || norm.ends_with(r"\windows\system32")
+        || norm.ends_with(r"\windows\syswow64")
+}
+
+fn is_system_tool_path(path: &str) -> bool {
+    let lower = Path::new(path.trim().trim_matches('"'))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    matches!(
+        lower.as_str(),
+        "msiexec.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "rundll32.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+    )
+}
+
+/// 判断注册表项是否属于“已卸载但未删干净注册表键”的孤立幽灵项
+fn is_ghost_uninstalled_entry(app: &InstalledApp) -> bool {
+    if !app.source.starts_with("registry") {
+        return false;
+    }
+    if let Some(ref exe) = app.executable_path {
+        if !is_uninstaller_exe(exe) && Path::new(exe).exists() {
+            return false;
+        }
+    }
+    if app
+        .key_files
+        .iter()
+        .any(|k| k.role == AppKeyFileRole::Shortcut && k.exists)
+    {
+        return false;
+    }
+    if let Some(ref dir) = app.install_location {
+        if Path::new(dir).is_dir() {
+            return false;
+        }
+    }
+    if let Some(ref uninst) = app.uninstaller_path {
+        if !is_system_tool_path(uninst) && Path::new(uninst).exists() {
+            return false;
+        }
+    }
+
+    if app.install_location.is_some() {
+        return true;
+    }
+    if let Some(ref uninst) = app.uninstaller_path {
+        if !is_system_tool_path(uninst) {
+            return true;
+        }
+    }
+    app.key_files.is_empty() || app.key_files.iter().all(|k| !k.exists)
+}
+
+fn expand_windows_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }

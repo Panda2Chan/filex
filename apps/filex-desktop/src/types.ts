@@ -165,6 +165,8 @@ export interface RuntimeStatus {
   pinned: boolean;
   auto_hide_on_blur: boolean;
   active_shortcut: string | null;
+  active_shortcut_preset?: string | null;
+  indexing_initial?: boolean;
   indexing_deep?: boolean;
   app_version?: string;
 }

@@ -10,7 +10,8 @@ use filex_app_analyzer::{
     discover_installed_apps, enrich_apps_with_size_lookup, scan_app_residuals,
 };
 use filex_core_index::{
-    analyze_space_killers, inspect_storage, FileIndex, FrecencyStore, SmartScanner, VolumeScanner,
+    analyze_space_killers, inspect_storage, strip_windows_verbatim_prefix, FileIndex,
+    FrecencyStore, SmartScanner, VolumeScanner,
 };
 use filex_extensions::{CommandContext, ExtensionRegistry};
 use filex_ipc::IpcClient;
@@ -19,7 +20,7 @@ use filex_protocol::{
     SearchQuery, SearchResponse, SpaceKillersReport, StorageOverview, WatcherStatus,
 };
 use serde::{Deserialize, Serialize};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
@@ -38,6 +39,10 @@ struct RuntimeStatus {
     auto_hide_on_blur: bool,
     /// 当前实际注册生效的全局唤起热键展示文本（若全部冲突则为 None）
     active_shortcut: Option<String>,
+    /// 当前实际注册生效的全局唤起热键预设键（如 `alt+space`）
+    active_shortcut_preset: Option<String>,
+    /// 是否正在执行启动后的首轮索引扫描
+    indexing_initial: bool,
     /// 是否正在后台执行第二阶段深度体积补全（此时第一阶段搜索已完全可用）
     indexing_deep: bool,
     /// 当前运行中的应用版本号
@@ -73,8 +78,12 @@ struct AppState {
     last_shown_ms: AtomicU64,
     /// 递增索引代数，防止旧一轮后台深扫覆盖用户刚刚切换的新索引范围
     index_generation: AtomicU64,
+    indexing_initial: AtomicBool,
     indexing_deep: AtomicBool,
     active_shortcut: RwLock<Option<String>>,
+    active_shortcut_preset: RwLock<Option<String>>,
+    tray_toggle_item: RwLock<Option<MenuItem<tauri::Wry>>>,
+    configured_roots: RwLock<Vec<PathBuf>>,
     extensions: ExtensionRegistry,
     frecency: RwLock<FrecencyStore>,
     index: RwLock<FileIndex>,
@@ -86,6 +95,7 @@ impl AppState {
         let frecency = FrecencyStore::default_storage_path()
             .map(|p| FrecencyStore::load_from_file(&p))
             .unwrap_or_default();
+        let initial_roots = default_initial_roots();
         Self {
             ipc_client: IpcClient::default_endpoint(),
             service_connected: AtomicBool::new(false),
@@ -93,8 +103,12 @@ impl AppState {
             auto_hide_on_blur: AtomicBool::new(true),
             last_shown_ms: AtomicU64::new(now_ms()),
             index_generation: AtomicU64::new(0),
+            indexing_initial: AtomicBool::new(true),
             indexing_deep: AtomicBool::new(false),
             active_shortcut: RwLock::new(None),
+            active_shortcut_preset: RwLock::new(None),
+            tray_toggle_item: RwLock::new(None),
+            configured_roots: RwLock::new(initial_roots),
             extensions: ExtensionRegistry::with_builtins(),
             frecency: RwLock::new(frecency),
             index: RwLock::new(FileIndex::default()),
@@ -123,21 +137,37 @@ async fn get_runtime_status(
 ) -> Result<RuntimeStatus, String> {
     let watcher = match state.try_ipc(IpcRequest::GetWatcherStatus).await {
         Some(IpcResponse::WatcherStatus(ws)) => ws,
-        _ => WatcherStatus {
-            active: false,
-            backend: "embedded-static".into(),
-            watched_roots: state
+        _ => {
+            let mut watched_roots = state
                 .index
                 .read()
                 .map(|g| g.stats().roots)
-                .unwrap_or_default(),
-            events_applied: 0,
-            last_event_unix_ms: None,
-        },
+                .unwrap_or_default();
+            if watched_roots.is_empty() {
+                if let Ok(configured) = state.configured_roots.read() {
+                    watched_roots = configured
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                }
+            }
+            WatcherStatus {
+                active: false,
+                backend: "embedded-static".into(),
+                watched_roots,
+                events_applied: 0,
+                last_event_unix_ms: None,
+            }
+        }
     };
 
     let connected = state.service_connected.load(Ordering::Relaxed);
     let active_shortcut = state.active_shortcut.read().ok().and_then(|g| g.clone());
+    let active_shortcut_preset = state
+        .active_shortcut_preset
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
     Ok(RuntimeStatus {
         mode: if connected {
             "service-ipc".into()
@@ -150,6 +180,8 @@ async fn get_runtime_status(
         pinned: state.pinned.load(Ordering::Relaxed),
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
         active_shortcut,
+        active_shortcut_preset,
+        indexing_initial: state.indexing_initial.load(Ordering::Relaxed),
         indexing_deep: state.indexing_deep.load(Ordering::Relaxed),
         app_version: app.package_info().version.to_string(),
     })
@@ -278,15 +310,38 @@ fn set_global_shortcut(
     let (shortcut, label) = parse_shortcut_preset(&preset)
         .ok_or_else(|| format!("不支持的快捷键预设: {preset}"))?;
 
+    let prev_preset = state
+        .active_shortcut_preset
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+
     let _ = app.global_shortcut().unregister_all();
-    app.global_shortcut()
-        .register(shortcut)
-        .map_err(|e| format!("快捷键 {label} 注册失败（可能已被系统或其他应用占用）: {e}"))?;
+    if let Err(e) = app.global_shortcut().register(shortcut) {
+        // 注册失败时尽量恢复原先有效的热键，避免用户陷入无热键可用状态
+        if let Some(ref prev) = prev_preset {
+            if let Some((prev_sc, _)) = parse_shortcut_preset(prev) {
+                let _ = app.global_shortcut().register(prev_sc);
+            }
+        }
+        return Err(format!(
+            "快捷键 {label} 注册失败（可能已被系统或其他应用占用）: {e}"
+        ));
+    }
 
     if let Ok(mut guard) = state.active_shortcut.write() {
         *guard = Some(label.to_string());
     }
-    info!("已切换全局唤起快捷键: {label}");
+    if let Ok(mut guard) = state.active_shortcut_preset.write() {
+        *guard = Some(preset.clone());
+    }
+    if let Ok(guard) = state.tray_toggle_item.read() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(format!("显示 / 隐藏 FileX ({label})"));
+        }
+    }
+    save_shortcut_preset(&preset);
+    info!("已切换并持久化全局唤起快捷键: {label} ({preset})");
     Ok(label.to_string())
 }
 
@@ -319,8 +374,16 @@ async fn get_index_stats(state: State<'_, AppState>) -> Result<IndexStats, Strin
     if let Some(IpcResponse::Stats(stats)) = state.try_ipc(IpcRequest::GetStats).await {
         return Ok(stats);
     }
-    let guard = state.index.read().map_err(|e| e.to_string())?;
-    Ok(guard.stats())
+    let mut stats = state.index.read().map_err(|e| e.to_string())?.stats();
+    if stats.roots.is_empty() {
+        if let Ok(configured) = state.configured_roots.read() {
+            stats.roots = configured
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+        }
+    }
+    Ok(stats)
 }
 
 #[tauri::command]
@@ -468,10 +531,13 @@ async fn get_storage_overview(
     Ok(inspect_storage(&guard, path.as_deref(), resolved_limit))
 }
 
-/// 持久化在用户配置目录的索引范围设置
+/// 持久化在用户配置目录的索引范围与快捷键设置
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UserSettings {
+    #[serde(default)]
     indexed_roots: Vec<String>,
+    #[serde(default)]
+    shortcut_preset: Option<String>,
 }
 
 /// 推荐的一键勾选索引目录
@@ -499,16 +565,77 @@ fn settings_file_path() -> Option<PathBuf> {
     }
 }
 
+fn load_user_settings() -> UserSettings {
+    let Some(path) = settings_file_path() else {
+        return UserSettings::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UserSettings::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_user_settings(settings: &UserSettings) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn clean_and_dedup_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let clean = strip_windows_verbatim_prefix(root);
+        let raw = clean.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        let (key, display_path) = {
+            let mut normalized = trimmed.replace('/', "\\");
+            while normalized.len() > 3 && normalized.ends_with('\\') {
+                normalized.pop();
+            }
+            if normalized.len() == 2 && normalized.ends_with(':') {
+                normalized.push('\\');
+            }
+            let k = normalized.to_lowercase();
+            (k, normalized)
+        };
+        #[cfg(not(windows))]
+        let (key, display_path) = {
+            let mut normalized = trimmed.to_string();
+            while normalized.len() > 1 && normalized.ends_with('/') {
+                normalized.pop();
+            }
+            (normalized.clone(), normalized)
+        };
+        if seen.insert(key) {
+            out.push(PathBuf::from(display_path));
+        }
+    }
+    out
+}
+
 fn load_saved_roots() -> Option<Vec<PathBuf>> {
-    let path = settings_file_path()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    let settings: UserSettings = serde_json::from_str(&raw).ok()?;
-    let roots: Vec<PathBuf> = settings
-        .indexed_roots
-        .into_iter()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
+    let settings = load_user_settings();
+    let roots: Vec<PathBuf> = clean_and_dedup_roots(
+        settings
+            .indexed_roots
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    )
+    .into_iter()
+    .filter(|p| p.exists())
+    .collect();
     if roots.is_empty() {
         None
     } else {
@@ -517,21 +644,26 @@ fn load_saved_roots() -> Option<Vec<PathBuf>> {
 }
 
 fn save_indexed_roots(roots: &[PathBuf]) {
-    let Some(path) = settings_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let settings = UserSettings {
-        indexed_roots: roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
-    };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {
-        let _ = std::fs::write(path, bytes);
-    }
+    let clean = clean_and_dedup_roots(roots.to_vec());
+    let mut settings = load_user_settings();
+    settings.indexed_roots = clean
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    save_user_settings(&settings);
+}
+
+fn load_saved_shortcut_preset() -> Option<String> {
+    let settings = load_user_settings();
+    settings
+        .shortcut_preset
+        .filter(|p| parse_shortcut_preset(p).is_some())
+}
+
+fn save_shortcut_preset(preset: &str) {
+    let mut settings = load_user_settings();
+    settings.shortcut_preset = Some(preset.to_string());
+    save_user_settings(&settings);
 }
 
 #[tauri::command]
@@ -606,7 +738,7 @@ async fn reindex_paths(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<IndexStats, String> {
-    let target_roots: Vec<PathBuf> = if roots.is_empty() {
+    let target_roots: Vec<PathBuf> = clean_and_dedup_roots(if roots.is_empty() {
         default_initial_roots()
     } else {
         roots
@@ -615,9 +747,12 @@ async fn reindex_paths(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect()
-    };
+    });
 
     if !target_roots.is_empty() {
+        if let Ok(mut guard) = state.configured_roots.write() {
+            *guard = target_roots.clone();
+        }
         save_indexed_roots(&target_roots);
     }
 
@@ -652,6 +787,7 @@ async fn reindex_paths(
         let mut guard = state.index.write().map_err(|e| e.to_string())?;
         *guard = new_index;
     }
+    state.indexing_initial.store(false, Ordering::Relaxed);
     let _ = app.emit("filex://index-ready", &stats);
 
     // 若本次首扫走的是快速剪枝模式，后台异步补全 node_modules/target 等目录的精确体积
@@ -1082,10 +1218,10 @@ fn parse_shortcut_preset(preset: &str) -> Option<(Shortcut, &'static str)> {
     }
 }
 
-/// 按优先级依次尝试注册全局快捷键，自动绕开被系统或第三方启动器占用的组合
-fn register_default_shortcut(app: &AppHandle) -> Option<String> {
-    let candidates = if cfg!(target_os = "macos") {
-        [
+/// 按优先级依次尝试注册全局快捷键（优先恢复用户已保存的偏好，其次自动绕开冲突组合）
+fn register_default_shortcut(app: &AppHandle) -> Option<(String, String)> {
+    let default_candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
             "alt+space",
             "super+shift+space",
             "alt+shift+space",
@@ -1093,7 +1229,7 @@ fn register_default_shortcut(app: &AppHandle) -> Option<String> {
             "alt+f",
         ]
     } else {
-        [
+        &[
             "alt+space",
             "ctrl+shift+space",
             "alt+shift+space",
@@ -1102,12 +1238,22 @@ fn register_default_shortcut(app: &AppHandle) -> Option<String> {
         ]
     };
 
+    let mut candidates: Vec<String> = Vec::with_capacity(default_candidates.len() + 1);
+    if let Some(saved) = load_saved_shortcut_preset() {
+        candidates.push(saved);
+    }
+    for &preset in default_candidates {
+        if !candidates.iter().any(|c| c == preset) {
+            candidates.push(preset.to_string());
+        }
+    }
+
     for preset in candidates {
-        if let Some((shortcut, label)) = parse_shortcut_preset(preset) {
+        if let Some((shortcut, label)) = parse_shortcut_preset(&preset) {
             match app.global_shortcut().register(shortcut) {
                 Ok(()) => {
-                    info!("已注册全局唤起快捷键: {label}");
-                    return Some(label.to_string());
+                    info!("已注册全局唤起快捷键: {label} ({preset})");
+                    return Some((preset, label.to_string()));
                 }
                 Err(err) => {
                     warn!("尝试注册快捷键 {label} 失败（可能被其他程序占用）: {err}");
@@ -1128,6 +1274,12 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: Option<&str>) {
     let Ok(toggle_item) = MenuItemBuilder::with_id("toggle", toggle_label).build(app) else {
         return;
     };
+    {
+        let state = app.state::<AppState>();
+        if let Ok(mut guard) = state.tray_toggle_item.write() {
+            *guard = Some(toggle_item.clone());
+        }
+    }
     let Ok(update_item) = MenuItemBuilder::with_id("check_update", "检查更新...").build(app) else {
         return;
     };
@@ -1358,7 +1510,20 @@ pub fn run() {
         .compact()
         .try_init();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    // 单例模式：必须作为首个插件注册，Windows/macOS/Linux 再次启动时直接唤起已有主窗口
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            info!("检测到重复启动实例，自动唤起已有 FileX 主窗口");
+            if let Some(window) = app.get_webview_window("main") {
+                show_main_window(app, &window);
+            }
+        }));
+    }
+
+    builder
         .manage(AppState::new())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -1403,14 +1568,36 @@ pub fn run() {
                 let _ = window.set_visible_on_all_workspaces(true);
             }
 
-            let active_label = register_default_shortcut(app.handle());
+            let active_shortcut = register_default_shortcut(app.handle());
+            let active_label = active_shortcut.as_ref().map(|(_, label)| label.clone());
             {
                 let state = app.state::<AppState>();
                 if let Ok(mut guard) = state.active_shortcut.write() {
                     *guard = active_label.clone();
                 };
+                if let Ok(mut guard) = state.active_shortcut_preset.write() {
+                    *guard = active_shortcut.map(|(preset, _)| preset);
+                };
             }
             setup_system_tray(app.handle(), active_label.as_deref());
+
+            // 并发预扫描本机已安装应用，确保全盘索引建索期间“应用直达”也能立即响应
+            let apps_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(mut apps) =
+                    tauri::async_runtime::spawn_blocking(|| discover_installed_apps(None)).await
+                {
+                    let state = apps_handle.state::<AppState>();
+                    if let Ok(idx_guard) = state.index.read() {
+                        enrich_apps_with_size_lookup(&mut apps, |dir| {
+                            idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                        });
+                    }
+                    if let Ok(mut guard) = state.apps.write() {
+                        *guard = apps;
+                    };
+                }
+            });
 
             // 启动时优先探测后台 `filex-service`；仅在服务不可用时才在进程内预热索引
             let handle = app.handle().clone();
@@ -1425,11 +1612,25 @@ pub fn run() {
 
                 if has_service {
                     info!("已连接 FileX 后台常驻服务 (IPC)，复用常驻全盘索引");
+                    let state = handle.state::<AppState>();
+                    state.indexing_initial.store(false, Ordering::Relaxed);
+                    if let Some(IpcResponse::Stats(stats)) =
+                        state.try_ipc(IpcRequest::GetStats).await
+                    {
+                        let _ = handle.emit("filex://index-ready", &stats);
+                    }
                     return;
                 }
 
                 info!("未检测到运行中的 filex-service，启动内置引擎两阶段渐进建索");
-                let roots = default_initial_roots();
+                let roots = {
+                    let state = handle.state::<AppState>();
+                    state
+                        .configured_roots
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| default_initial_roots())
+                };
                 info!("FileX 内置引擎初始索引目录: {:?}", roots);
                 let generation = {
                     let state = handle.state::<AppState>();
@@ -1437,36 +1638,47 @@ pub fn run() {
                 };
                 let fast_roots = roots.clone();
                 let mut need_deep_pass = false;
-                if let Ok(Ok(index)) = tauri::async_runtime::spawn_blocking(move || {
+                let scan_res = tauri::async_runtime::spawn_blocking(move || {
                     SmartScanner.scan_roots_fast(&fast_roots)
                 })
-                .await
-                {
-                    let state = handle.state::<AppState>();
-                    let stats = index.stats();
-                    need_deep_pass = stats.scanner_backend == "parallel-walk-fast";
-                    if let Ok(mut guard) = state.index.write() {
-                        *guard = index;
-                    };
-                    info!(
-                        "FileX 第一阶段快速检索就绪: {} 项，耗时 {} ms",
-                        stats.total_entries, stats.scan_duration_ms
-                    );
-                    let _ = handle.emit("filex://index-ready", &stats);
+                .await;
+
+                let state = handle.state::<AppState>();
+                // 若期间用户已通过界面主动重设索引范围，则丢弃启动首扫结果
+                if state.index_generation.load(Ordering::Relaxed) != generation {
+                    state.indexing_initial.store(false, Ordering::Relaxed);
+                    return;
                 }
 
-                if let Ok(mut apps) =
-                    tauri::async_runtime::spawn_blocking(|| discover_installed_apps(None)).await
-                {
-                    let state = handle.state::<AppState>();
-                    if let Ok(idx_guard) = state.index.read() {
-                        enrich_apps_with_size_lookup(&mut apps, |dir| {
-                            idx_guard.get_by_path(dir).map(|n| n.effective_size())
-                        });
+                match scan_res {
+                    Ok(Ok(index)) => {
+                        let stats = index.stats();
+                        need_deep_pass = stats.scanner_backend == "parallel-walk-fast";
+                        if let Ok(mut guard) = state.index.write() {
+                            *guard = index;
+                        };
+                        if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                            (state.index.read(), state.apps.write())
+                        {
+                            enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                                idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                            });
+                        }
+                        state.indexing_initial.store(false, Ordering::Relaxed);
+                        info!(
+                            "FileX 第一阶段快速检索就绪: {} 项，耗时 {} ms",
+                            stats.total_entries, stats.scan_duration_ms
+                        );
+                        let _ = handle.emit("filex://index-ready", &stats);
                     }
-                    if let Ok(mut guard) = state.apps.write() {
-                        *guard = apps;
-                    };
+                    Ok(Err(err)) => {
+                        warn!("FileX 启动首轮索引扫描失败: {err}");
+                        state.indexing_initial.store(false, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        warn!("FileX 启动首轮索引任务异常: {err}");
+                        state.indexing_initial.store(false, Ordering::Relaxed);
+                    }
                 }
 
                 // 第二阶段后台静默补全 node_modules / target 等目录精确体积，不阻塞搜索
