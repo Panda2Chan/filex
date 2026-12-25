@@ -47,16 +47,19 @@ jobs:
         working-directory: apps/filex-desktop
         run: pnpm install --frozen-lockfile || pnpm install
 
-      - name: Build Tauri 2.0 Windows installers (.msi / .exe)
+      - name: Build Tauri 2.0 Windows installers (.msi / .exe) & updater signature
         working-directory: apps/filex-desktop
-        run: pnpm tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: pnpm tauri build --config src-tauri/tauri.release.conf.json
 
       - name: Collect Windows release artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-windows
           Compress-Archive -Path target/release/filex.exe, target/release/filex-service.exe, README.md, LICENSE -DestinationPath dist-windows/filex-cli-service-win64.zip -Force
-          Get-ChildItem -Path target/release/bundle -Recurse -Include *.msi,*.exe | Copy-Item -Destination dist-windows/ -Force
+          Get-ChildItem -Path target/release/bundle -Recurse -Include *.msi,*.exe,*.sig | Copy-Item -Destination dist-windows/ -Force
           Get-ChildItem dist-windows
 
       - name: Upload Windows artifacts
@@ -97,9 +100,12 @@ jobs:
         working-directory: apps/filex-desktop
         run: pnpm install --frozen-lockfile || pnpm install
 
-      - name: Build Tauri 2.0 macOS app & DMG
+      - name: Build Tauri 2.0 macOS app, DMG & updater signature
         working-directory: apps/filex-desktop
-        run: pnpm tauri build --bundles dmg,app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: pnpm tauri build --bundles dmg,app --config src-tauri/tauri.release.conf.json
 
       - name: Verify macOS bundle code signature
         run: codesign --verify --deep --strict --verbose=2 target/release/bundle/macos/FileX.app
@@ -109,6 +115,7 @@ jobs:
           mkdir -p dist-macos
           tar -czf dist-macos/filex-cli-service-macos-arm64.tar.gz -C target/release filex filex-service
           find target/release/bundle/dmg -maxdepth 2 -name "*.dmg" -exec cp {} dist-macos/ \;
+          find target/release/bundle/macos -maxdepth 2 \( -name "*.app.tar.gz" -o -name "*.app.tar.gz.sig" \) -exec cp {} dist-macos/ \;
           ls -lh dist-macos
 
       - name: Upload macOS artifacts
@@ -134,6 +141,57 @@ jobs:
         with:
           name: filex-macos-artifacts
           path: release-assets
+
+      - name: Generate Tauri updater manifest (latest.json)
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os, sys
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          version = tag.lstrip("v")
+          repo = os.environ["GITHUB_REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          platforms = {}
+
+          win_sigs = sorted(glob.glob("release-assets/*-setup.exe.sig")) or sorted(glob.glob("release-assets/*.msi.sig"))
+          if win_sigs:
+              sig_path = win_sigs[0]
+              asset_name = os.path.basename(sig_path)[:-4]
+              with open(sig_path, "r", encoding="utf-8") as f:
+                  platforms["windows-x86_64"] = {
+                      "signature": f.read().strip(),
+                      "url": f"{base_url}/{asset_name}",
+                  }
+
+          mac_sigs = sorted(glob.glob("release-assets/*.app.tar.gz.sig"))
+          if mac_sigs:
+              sig_path = mac_sigs[0]
+              asset_name = os.path.basename(sig_path)[:-4]
+              with open(sig_path, "r", encoding="utf-8") as f:
+                  platforms["darwin-aarch64"] = {
+                      "signature": f.read().strip(),
+                      "url": f"{base_url}/{asset_name}",
+                  }
+
+          if "windows-x86_64" not in platforms or "darwin-aarch64" not in platforms:
+              print("ERROR: missing expected updater signatures:", platforms.keys(), file=sys.stderr)
+              sys.exit(1)
+
+          manifest = {
+              "version": version,
+              "notes": f"FileX {tag} 已发布，点击「一键更新并重启」自动完成校验安装。",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          out_path = "release-assets/latest.json"
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
 
       - name: List collected release assets
         run: ls -lh release-assets

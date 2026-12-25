@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppWindow,
   ArrowUpDown,
+  Download,
+  FolderSearch,
   HardDrive,
   Pin,
   Radio,
@@ -13,6 +15,7 @@ import { BrandMark } from './components/BrandMark';
 import { IndexScopeModal } from './components/IndexScopeModal';
 import { SearchPane } from './components/SearchPane';
 import { StoragePane } from './components/StoragePane';
+import { UpdateModal } from './components/UpdateModal';
 import { filexApi, isTauriRuntime } from './lib/bridge';
 import { formatBytes, formatDurationUs } from './lib/format';
 import type {
@@ -23,6 +26,8 @@ import type {
   SearchResponse,
   SortBy,
   StorageOverview,
+  UpdateInfo,
+  UpdateProgressPayload,
   ViewMode,
 } from './types';
 
@@ -45,7 +50,14 @@ export function App() {
   const [storage, setStorage] = useState<StorageOverview | null>(null);
   const [storagePath, setStoragePath] = useState<string | undefined>(undefined);
   const [indexing, setIndexing] = useState(false);
+  const [deepIndexing, setDeepIndexing] = useState(false);
   const [scopeModalOpen, setScopeModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [shortcutPresetIdx, setShortcutPresetIdx] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -74,6 +86,7 @@ export function App() {
       ]);
       setStats(nextStats);
       setRuntime(nextRuntime);
+      setDeepIndexing(Boolean(nextRuntime.indexing_deep));
     } catch (err) {
       console.error(err);
     }
@@ -156,6 +169,65 @@ export function App() {
     }
   }, []);
 
+  const handleCheckUpdate = useCallback(async (openModal = true) => {
+    if (openModal) setUpdateModalOpen(true);
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const info = await filexApi.checkForUpdate();
+      setUpdateInfo(info);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({ stage: 'downloading', downloaded: 0, total: null, percent: 0 });
+    try {
+      await filexApi.downloadAndInstallUpdate();
+    } catch (err) {
+      setUpdateError(String(err));
+      setUpdateInstalling(false);
+    }
+  }, []);
+
+  // 监听内置更新事件（启动静默发现新版本、下载安装进度、托盘菜单“检查更新”）
+  useEffect(() => {
+    let unlistenAvail: (() => void) | undefined;
+    let unlistenProg: (() => void) | undefined;
+    let unlistenOpen: (() => void) | undefined;
+    void filexApi
+      .onUpdateAvailable((info) => {
+        setUpdateInfo(info);
+      })
+      .then((fn) => {
+        unlistenAvail = fn;
+      });
+    void filexApi
+      .onUpdateProgress((prog) => {
+        setUpdateProgress(prog);
+      })
+      .then((fn) => {
+        unlistenProg = fn;
+      });
+    void filexApi
+      .onOpenUpdateCheck(() => {
+        void handleCheckUpdate(true);
+      })
+      .then((fn) => {
+        unlistenOpen = fn;
+      });
+    return () => {
+      unlistenAvail?.();
+      unlistenProg?.();
+      unlistenOpen?.();
+    };
+  }, [handleCheckUpdate]);
+
   // 窗口通过快捷键或菜单栏图标唤起时，自动聚焦并全选搜索框
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -172,19 +244,31 @@ export function App() {
     };
   }, []);
 
-  // 监听后台索引完成事件，无论冷启动扫了多久，就绪瞬间自动刷新统计和搜索结果
+  // 监听后台索引完成与第二阶段体积补全事件，就绪瞬间自动刷新统计和搜索结果
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenReady: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
     void filexApi
       .onIndexReady((readyStats) => {
         setStats(readyStats);
+        if (readyStats.scanner_backend !== 'parallel-walk-fast') {
+          setDeepIndexing(false);
+        }
         void runSearch(query, sortBy);
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenReady = fn;
+      });
+    void filexApi
+      .onIndexProgress((running) => {
+        setDeepIndexing(running);
+      })
+      .then((fn) => {
+        unlistenProgress = fn;
       });
     return () => {
-      unlisten?.();
+      unlistenReady?.();
+      unlistenProgress?.();
     };
   }, [query, sortBy, runSearch]);
 
@@ -696,6 +780,17 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {updateInfo?.available && updateInfo.latest_version && (
+            <button
+              type="button"
+              onClick={() => setUpdateModalOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40 hover:bg-[#38BDF8]/25 transition-colors cursor-pointer"
+              title="点击一键下载安装并重启到最新版本"
+            >
+              <Download className="w-3 h-3" />
+              发现新版本 v{updateInfo.latest_version}
+            </button>
+          )}
           {view === 'search' && (
             <button
               type="button"
@@ -721,6 +816,8 @@ export function App() {
             hits={searchResp?.hits ?? []}
             commands={commands}
             selectedIndex={selectedIdx}
+            indexedRoots={stats?.roots ?? []}
+            deepIndexing={deepIndexing}
             onSelect={setSelectedIdx}
             onOpen={(p) => void handleOpen(p)}
             onReveal={(p) => void handleReveal(p)}
@@ -731,6 +828,7 @@ export function App() {
             }}
             onInsertSyntax={insertSyntaxToken}
             onExecuteCommand={(cmd, secondary) => void handleExecuteCommand(cmd, secondary)}
+            onOpenScopeModal={() => setScopeModalOpen(true)}
           />
         )}
 
@@ -841,20 +939,40 @@ export function App() {
               type="button"
               onClick={() => setScopeModalOpen(true)}
               title={`当前索引目录：\n${stats.roots.join('\n')}\n（点击管理索引范围）`}
-              className="px-1.5 py-0.5 rounded hover:bg-[#1E232B] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] hover:text-[#E6EAF0] transition-colors cursor-pointer"
             >
-              {stats.roots.length} 目录 · {stats.total_entries.toLocaleString()} 项 ·{' '}
-              {formatBytes(stats.total_size)}
+              <FolderSearch className="w-3 h-3 text-[#38BDF8]" />
+              <span>
+                索引范围 · {stats.roots.length} 目录 · {stats.total_entries.toLocaleString()} 项 ·{' '}
+                {formatBytes(stats.total_size)}
+              </span>
+              {deepIndexing && (
+                <span className="text-[10px] text-[#38BDF8] animate-pulse">· 补全目录体积中</span>
+              )}
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setScopeModalOpen(true)}
-              className="hover:text-[#E6EAF0] cursor-pointer"
+              className="flex items-center gap-1.5 hover:text-[#E6EAF0] cursor-pointer"
             >
+              <FolderSearch className="w-3 h-3 text-[#38BDF8] animate-pulse" />
               正在初始化索引...
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => void handleCheckUpdate(true)}
+            title="点击检查 FileX 新版本并支持一键更新"
+            className={`px-1.5 py-0.5 rounded font-mono hover:bg-[#1E232B] transition-colors cursor-pointer ${
+              updateInfo?.available
+                ? 'text-[#38BDF8] font-medium'
+                : 'text-[#7A8599] hover:text-[#E6EAF0]'
+            }`}
+          >
+            v{runtime?.app_version ?? '0.1.2'}
+            {updateInfo?.available ? ' · 有更新' : ''}
+          </button>
         </div>
       </footer>
 
@@ -864,6 +982,20 @@ export function App() {
           indexing={indexing}
           onClose={() => setScopeModalOpen(false)}
           onApply={handleApplyIndexRoots}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          currentVersion={runtime?.app_version ?? '0.1.2'}
+          updateInfo={updateInfo}
+          checking={updateChecking}
+          installing={updateInstalling}
+          progress={updateProgress}
+          error={updateError}
+          onClose={() => setUpdateModalOpen(false)}
+          onRecheck={() => handleCheckUpdate(true)}
+          onInstall={handleInstallUpdate}
         />
       )}
     </div>

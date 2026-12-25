@@ -7,6 +7,7 @@ import {
   File,
   Folder,
   FolderOpen,
+  FolderSearch,
   HardDrive,
   Link2,
   Play,
@@ -20,6 +21,8 @@ interface SearchPaneProps {
   hits: SearchHit[];
   commands: CommandItem[];
   selectedIndex: number;
+  indexedRoots: string[];
+  deepIndexing: boolean;
   onSelect: (index: number) => void;
   onOpen: (path: string) => void;
   onReveal: (path: string) => void;
@@ -27,6 +30,7 @@ interface SearchPaneProps {
   onInspectDir: (path: string) => void;
   onInsertSyntax: (token: string) => void;
   onExecuteCommand: (cmd: CommandItem, secondary?: boolean) => void;
+  onOpenScopeModal: () => void;
 }
 
 const SYNTAX_HINTS = [
@@ -40,6 +44,8 @@ export function SearchPane({
   hits,
   commands,
   selectedIndex,
+  indexedRoots,
+  deepIndexing,
   onSelect,
   onOpen,
   onReveal,
@@ -47,6 +53,7 @@ export function SearchPane({
   onInspectDir,
   onInsertSyntax,
   onExecuteCommand,
+  onOpenScopeModal,
 }: SearchPaneProps) {
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const [preview, setPreview] = useState<FilePreview | null>(null);
@@ -128,6 +135,25 @@ export function SearchPane({
                 试试输入部分名称、算式（<code className="text-[#8A94A6]">256gb to mb</code>），或{' '}
                 <code className="text-[#8A94A6]">type:dir size:&gt;100mb</code>
               </p>
+              {indexedRoots.length > 0 && (
+                <p className="text-[11px] text-[#687385] mt-3 max-w-md truncate">
+                  当前索引范围（{indexedRoots.length} 个目录）：
+                  {indexedRoots
+                    .map((r) => r.split(/[\\/]/).filter(Boolean).pop() || r)
+                    .slice(0, 6)
+                    .join('、')}
+                  {indexedRoots.length > 6 ? ' 等' : ''}
+                  {deepIndexing ? '（正在后台补全深层目录）' : ''}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={onOpenScopeModal}
+                className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs bg-[#1E232B] text-[#E6EAF0] border border-[#2D333E] hover:border-[#38BDF8]/60 transition-colors cursor-pointer"
+              >
+                <FolderSearch className="w-3.5 h-3.5 text-[#38BDF8]" />
+                管理索引范围（添加目录）
+              </button>
             </div>
           ) : (
             <>

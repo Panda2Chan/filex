@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filex_app_analyzer::{
     discover_installed_apps, enrich_apps_with_size_lookup, scan_app_residuals,
@@ -23,6 +23,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
 
 /// 前端状态栏展示的运行模式与悬浮窗行为状态
@@ -37,6 +38,29 @@ struct RuntimeStatus {
     auto_hide_on_blur: bool,
     /// 当前实际注册生效的全局唤起热键展示文本（若全部冲突则为 None）
     active_shortcut: Option<String>,
+    /// 是否正在后台执行第二阶段深度体积补全（此时第一阶段搜索已完全可用）
+    indexing_deep: bool,
+    /// 当前运行中的应用版本号
+    app_version: String,
+}
+
+/// 应用内置发现更新返回结果
+#[derive(Debug, Clone, Serialize)]
+struct UpdateInfo {
+    current_version: String,
+    available: bool,
+    latest_version: Option<String>,
+    notes: Option<String>,
+    pub_date: Option<String>,
+}
+
+/// 下载并安装更新时的实时进度推送
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressPayload {
+    stage: String,
+    downloaded: u64,
+    total: Option<u64>,
+    percent: Option<u8>,
 }
 
 /// 桌面宿主内存状态：优先转发至常驻 `filex-service`，服务未运行时自动无缝回退内置索引
@@ -47,6 +71,9 @@ struct AppState {
     auto_hide_on_blur: AtomicBool,
     /// 记录最近一次弹出窗口的时间戳（毫秒），用于防抖避免刚唤起瞬间误触发失焦隐藏
     last_shown_ms: AtomicU64,
+    /// 递增索引代数，防止旧一轮后台深扫覆盖用户刚刚切换的新索引范围
+    index_generation: AtomicU64,
+    indexing_deep: AtomicBool,
     active_shortcut: RwLock<Option<String>>,
     extensions: ExtensionRegistry,
     frecency: RwLock<FrecencyStore>,
@@ -65,6 +92,8 @@ impl AppState {
             pinned: AtomicBool::new(false),
             auto_hide_on_blur: AtomicBool::new(true),
             last_shown_ms: AtomicU64::new(now_ms()),
+            index_generation: AtomicU64::new(0),
+            indexing_deep: AtomicBool::new(false),
             active_shortcut: RwLock::new(None),
             extensions: ExtensionRegistry::with_builtins(),
             frecency: RwLock::new(frecency),
@@ -88,7 +117,10 @@ impl AppState {
 }
 
 #[tauri::command]
-async fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
+async fn get_runtime_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatus, String> {
     let watcher = match state.try_ipc(IpcRequest::GetWatcherStatus).await {
         Some(IpcResponse::WatcherStatus(ws)) => ws,
         _ => WatcherStatus {
@@ -118,7 +150,123 @@ async fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus,
         pinned: state.pinned.load(Ordering::Relaxed),
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
         active_shortcut,
+        indexing_deep: state.indexing_deep.load(Ordering::Relaxed),
+        app_version: app.package_info().version.to_string(),
     })
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    let current_version = app.package_info().version.to_string();
+    let updater = app
+        .updater()
+        .map_err(|e| format!("初始化内置更新引擎失败: {e}"))?;
+    match updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败（请确认网络连接）: {e}"))?
+    {
+        Some(update) => Ok(UpdateInfo {
+            current_version,
+            available: true,
+            latest_version: Some(update.version.clone()),
+            notes: update.body.clone(),
+            pub_date: update.date.map(|d| d.to_string()),
+        }),
+        None => Ok(UpdateInfo {
+            current_version,
+            available: false,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn download_and_install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("初始化内置更新引擎失败: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("拉取新版本信息失败: {e}"))?
+    else {
+        return Err("当前已是最新版本，无需更新".into());
+    };
+
+    let _ = app.emit(
+        "filex://update-progress",
+        UpdateProgressPayload {
+            stage: "downloading".into(),
+            downloaded: 0,
+            total: None,
+            percent: Some(0),
+        },
+    );
+
+    let mut downloaded: u64 = 0;
+    let mut last_percent: Option<u8> = None;
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                downloaded = downloaded.saturating_add(chunk_length as u64);
+                let percent = content_length.and_then(|total| {
+                    if total > 0 {
+                        Some(((downloaded.saturating_mul(100) / total).min(100)) as u8)
+                    } else {
+                        None
+                    }
+                });
+                if percent != last_percent || downloaded == chunk_length as u64 {
+                    last_percent = percent;
+                    let _ = app_for_chunk.emit(
+                        "filex://update-progress",
+                        UpdateProgressPayload {
+                            stage: "downloading".into(),
+                            downloaded,
+                            total: content_length,
+                            percent,
+                        },
+                    );
+                }
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "filex://update-progress",
+                    UpdateProgressPayload {
+                        stage: "installing".into(),
+                        downloaded,
+                        total: None,
+                        percent: Some(100),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("下载或校验安装更新失败: {e}"))?;
+
+    let _ = app.emit(
+        "filex://update-progress",
+        UpdateProgressPayload {
+            stage: "restarting".into(),
+            downloaded,
+            total: None,
+            percent: Some(100),
+        },
+    );
+
+    let app_for_restart = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        app_for_restart.restart();
+    });
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -143,9 +291,12 @@ fn set_global_shortcut(
 }
 
 #[tauri::command]
-async fn reconnect_service(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
+async fn reconnect_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatus, String> {
     let _ = state.try_ipc(IpcRequest::Ping).await;
-    get_runtime_status(state).await
+    get_runtime_status(app, state).await
 }
 
 #[tauri::command]
@@ -422,21 +573,15 @@ fn get_suggested_roots() -> Vec<SuggestedRoot> {
     {
         if let Ok(home) = std::env::var("HOME") {
             let base = PathBuf::from(&home);
-            for (label, sub) in [
-                ("下载 (Downloads)", "Downloads"),
-                ("桌面 (Desktop)", "Desktop"),
-                ("文稿 (Documents)", "Documents"),
-                ("图片 (Pictures)", "Pictures"),
-                ("影片 (Movies)", "Movies"),
-                ("代码 (code)", "code"),
-            ] {
-                let p = base.join(sub);
-                if p.exists() {
-                    list.push(SuggestedRoot {
-                        label: label.into(),
-                        path: p.to_string_lossy().into_owned(),
-                    });
-                }
+            for dir in discover_unix_home_roots(&base) {
+                let name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                list.push(SuggestedRoot {
+                    label: friendly_unix_dir_label(&name),
+                    path: dir.to_string_lossy().into_owned(),
+                });
             }
             list.push(SuggestedRoot {
                 label: "用户主目录 (~)".into(),
@@ -494,8 +639,10 @@ async fn reindex_paths(
         }
     }
 
+    let generation = state.index_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let fast_roots = target_roots.clone();
     let new_index =
-        tauri::async_runtime::spawn_blocking(move || SmartScanner.scan_roots(&target_roots))
+        tauri::async_runtime::spawn_blocking(move || SmartScanner.scan_roots_fast(&fast_roots))
             .await
             .map_err(|e| format!("后台索引任务执行失败: {e}"))?
             .map_err(|e| e.to_string())?;
@@ -506,6 +653,14 @@ async fn reindex_paths(
         *guard = new_index;
     }
     let _ = app.emit("filex://index-ready", &stats);
+
+    // 若本次首扫走的是快速剪枝模式，后台异步补全 node_modules/target 等目录的精确体积
+    if stats.scanner_backend == "parallel-walk-fast" {
+        spawn_deep_index_refresh(app.clone(), target_roots, generation);
+    } else {
+        state.indexing_deep.store(false, Ordering::Relaxed);
+        let _ = app.emit("filex://index-progress", false);
+    }
     Ok(stats)
 }
 
@@ -973,11 +1128,15 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: Option<&str>) {
     let Ok(toggle_item) = MenuItemBuilder::with_id("toggle", toggle_label).build(app) else {
         return;
     };
+    let Ok(update_item) = MenuItemBuilder::with_id("check_update", "检查更新...").build(app) else {
+        return;
+    };
     let Ok(quit_item) = MenuItemBuilder::with_id("quit", "退出 FileX").build(app) else {
         return;
     };
     let Ok(menu) = MenuBuilder::new(app)
         .item(&toggle_item)
+        .item(&update_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -991,6 +1150,12 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: Option<&str>) {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle" => toggle_main_window(app),
+            "check_update" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    show_main_window(app, &window);
+                }
+                let _ = app.emit("filex://open-update-check", ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1032,6 +1197,116 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 自动发现 macOS/Linux 用户主目录下全部非隐藏、非系统敏感的用户目录（涵盖 Downloads/Desktop/Documents/code/Projects 等）
+#[cfg(not(windows))]
+fn discover_unix_home_roots(home: &Path) -> Vec<PathBuf> {
+    const SKIP_HOME_DIRS: &[&str] = &["library", "applications", "public"];
+    const PRIORITY_ORDER: &[&str] = &[
+        "downloads",
+        "desktop",
+        "documents",
+        "code",
+        "projects",
+        "workspace",
+        "work",
+        "dev",
+        "pictures",
+        "movies",
+        "music",
+    ];
+
+    let mut dirs: Vec<(usize, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if SKIP_HOME_DIRS.contains(&lower.as_str()) {
+                continue;
+            }
+            let rank = PRIORITY_ORDER
+                .iter()
+                .position(|p| *p == lower)
+                .unwrap_or(PRIORITY_ORDER.len());
+            dirs.push((rank, lower, entry.path()));
+        }
+    }
+
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let result: Vec<PathBuf> = dirs.into_iter().map(|(_, _, p)| p).collect();
+    if result.is_empty() {
+        vec![home.to_path_buf()]
+    } else {
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn friendly_unix_dir_label(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "downloads" => "下载 (Downloads)".into(),
+        "desktop" => "桌面 (Desktop)".into(),
+        "documents" => "文稿 (Documents)".into(),
+        "pictures" => "图片 (Pictures)".into(),
+        "movies" => "影片 (Movies)".into(),
+        "music" => "音乐 (Music)".into(),
+        "code" => format!("代码 ({name})"),
+        "projects" => format!("项目 ({name})"),
+        "workspace" => format!("工作区 ({name})"),
+        _ => name.to_string(),
+    }
+}
+
+/// 第二阶段后台静默深扫：不阻塞搜索与界面，完成后校验代数防竞态并无感热替换精确目录体积
+fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64) {
+    {
+        let state = app.state::<AppState>();
+        state.indexing_deep.store(true, Ordering::Relaxed);
+    }
+    let _ = app.emit("filex://index-progress", true);
+
+    tauri::async_runtime::spawn(async move {
+        let deep_res =
+            tauri::async_runtime::spawn_blocking(move || SmartScanner.scan_roots(&roots)).await;
+        let state = app.state::<AppState>();
+
+        // 若期间用户已手动切换新索引范围，则丢弃本轮过期深扫结果
+        if state.index_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
+
+        if let Ok(Ok(deep_index)) = deep_res {
+            let stats = deep_index.stats();
+            if let Ok(mut guard) = state.index.write() {
+                *guard = deep_index;
+            };
+            if let (Ok(idx_guard), Ok(mut apps_guard)) = (state.index.read(), state.apps.write()) {
+                enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                    idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                });
+            }
+            info!(
+                "FileX 后台深度体积补全完成: {} 项，耗时 {} ms",
+                stats.total_entries, stats.scan_duration_ms
+            );
+            state.indexing_deep.store(false, Ordering::Relaxed);
+            let _ = app.emit("filex://index-progress", false);
+            let _ = app.emit("filex://index-ready", &stats);
+        } else {
+            state.indexing_deep.store(false, Ordering::Relaxed);
+            let _ = app.emit("filex://index-progress", false);
+        }
+    });
+}
+
 fn default_initial_roots() -> Vec<PathBuf> {
     if let Some(saved) = load_saved_roots() {
         return saved;
@@ -1041,11 +1316,19 @@ fn default_initial_roots() -> Vec<PathBuf> {
     {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let base = PathBuf::from(&profile);
-            let mut dirs: Vec<PathBuf> = ["Desktop", "Downloads", "Documents", "Pictures"]
-                .into_iter()
-                .map(|sub| base.join(sub))
-                .filter(|p| p.exists())
-                .collect();
+            let mut dirs: Vec<PathBuf> = [
+                "Desktop",
+                "Downloads",
+                "Documents",
+                "Pictures",
+                "code",
+                "Projects",
+                "Workspace",
+            ]
+            .into_iter()
+            .map(|sub| base.join(sub))
+            .filter(|p| p.exists())
+            .collect();
             if !dirs.is_empty() {
                 return dirs;
             }
@@ -1059,16 +1342,7 @@ fn default_initial_roots() -> Vec<PathBuf> {
     {
         if let Ok(home) = std::env::var("HOME") {
             let base = PathBuf::from(&home);
-            // 默认优先索引用户日常高频目录（下载、桌面、文稿、图片），兼顾秒级启动与高覆盖率
-            let dirs: Vec<PathBuf> = ["Downloads", "Desktop", "Documents", "Pictures"]
-                .into_iter()
-                .map(|sub| base.join(sub))
-                .filter(|p| p.exists())
-                .collect();
-            if !dirs.is_empty() {
-                return dirs;
-            }
-            return vec![base];
+            return discover_unix_home_roots(&base);
         }
         if let Ok(cwd) = std::env::current_dir() {
             return vec![cwd];
@@ -1115,6 +1389,10 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            #[cfg(desktop)]
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+
             // macOS 设为 Accessory 策略：不在 Dock 栏和 Cmd+Tab 中常显，纯后台菜单栏常驻
             #[cfg(target_os = "macos")]
             {
@@ -1150,20 +1428,28 @@ pub fn run() {
                     return;
                 }
 
-                info!("未检测到运行中的 filex-service，启动内置引擎预热本地索引");
+                info!("未检测到运行中的 filex-service，启动内置引擎两阶段渐进建索");
                 let roots = default_initial_roots();
                 info!("FileX 内置引擎初始索引目录: {:?}", roots);
-                if let Ok(Ok(index)) =
-                    tauri::async_runtime::spawn_blocking(move || SmartScanner.scan_roots(&roots))
-                        .await
+                let generation = {
+                    let state = handle.state::<AppState>();
+                    state.index_generation.fetch_add(1, Ordering::Relaxed) + 1
+                };
+                let fast_roots = roots.clone();
+                let mut need_deep_pass = false;
+                if let Ok(Ok(index)) = tauri::async_runtime::spawn_blocking(move || {
+                    SmartScanner.scan_roots_fast(&fast_roots)
+                })
+                .await
                 {
                     let state = handle.state::<AppState>();
                     let stats = index.stats();
+                    need_deep_pass = stats.scanner_backend == "parallel-walk-fast";
                     if let Ok(mut guard) = state.index.write() {
                         *guard = index;
                     };
                     info!(
-                        "FileX 内置索引完成: {} 项，耗时 {} ms",
+                        "FileX 第一阶段快速检索就绪: {} 项，耗时 {} ms",
                         stats.total_entries, stats.scan_duration_ms
                     );
                     let _ = handle.emit("filex://index-ready", &stats);
@@ -1182,12 +1468,45 @@ pub fn run() {
                         *guard = apps;
                     };
                 }
+
+                // 第二阶段后台静默补全 node_modules / target 等目录精确体积，不阻塞搜索
+                if need_deep_pass {
+                    spawn_deep_index_refresh(handle.clone(), roots, generation);
+                }
+            });
+
+            // 启动 4 秒后静默检查一次新版本（无感不打扰，发现新版本时在前端浮现一键更新入口）
+            let update_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let Ok(updater) = update_handle.updater() else {
+                    return;
+                };
+                match updater.check().await {
+                    Ok(Some(update)) => {
+                        let info = UpdateInfo {
+                            current_version: update_handle.package_info().version.to_string(),
+                            available: true,
+                            latest_version: Some(update.version.clone()),
+                            notes: update.body.clone(),
+                            pub_date: update.date.map(|d| d.to_string()),
+                        };
+                        info!("发现 FileX 新版本: v{}", update.version);
+                        let _ = update_handle.emit("filex://update-available", &info);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!("启动静默检查更新跳过: {err}");
+                    }
+                }
             });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
+            check_for_update,
+            download_and_install_update,
             reconnect_service,
             set_window_pin,
             set_global_shortcut,

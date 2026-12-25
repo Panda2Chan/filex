@@ -55,3 +55,29 @@ impl VolumeScanner for SmartScanner {
         ParallelWalkScanner::default().scan_roots(roots)
     }
 }
+
+impl SmartScanner {
+    /// 第一阶段首秒快速建索：
+    /// - Windows NTFS 整卷优先直读 `$MFT`（本身即秒级全量，无需二次扫描）
+    /// - macOS / Linux / 非 NTFS 目录采用 `ParallelWalkScanner::fast_search()` 剪枝模式，秒级返回可搜索引
+    pub fn scan_roots_fast(&self, roots: &[PathBuf]) -> Result<FileIndex, IndexError> {
+        #[cfg(windows)]
+        {
+            let all_ntfs_volume_roots = !roots.is_empty()
+                && roots.iter().all(|r| ntfs_win::is_ntfs_volume_root(r));
+            if all_ntfs_volume_roots {
+                match NtfsMftScanner::default().scan_roots(roots) {
+                    Ok(index) => return Ok(index),
+                    Err(err) => {
+                        tracing::warn!(
+                            "NTFS MFT 直读不可用（{}），快速首扫降级为剪枝目录遍历",
+                            err
+                        );
+                    }
+                }
+            }
+        }
+
+        ParallelWalkScanner::fast_search().scan_roots(roots)
+    }
+}

@@ -165,6 +165,23 @@ export interface RuntimeStatus {
   pinned: boolean;
   auto_hide_on_blur: boolean;
   active_shortcut: string | null;
+  indexing_deep?: boolean;
+  app_version?: string;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  available: boolean;
+  latest_version: string | null;
+  notes: string | null;
+  pub_date: string | null;
+}
+
+export interface UpdateProgressPayload {
+  stage: 'downloading' | 'installing' | 'restarting' | string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
 }
 
 export type ActionKind =

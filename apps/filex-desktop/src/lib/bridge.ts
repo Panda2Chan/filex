@@ -12,6 +12,8 @@ import type {
   SpaceKillersReport,
   StorageOverview,
   SuggestedRoot,
+  UpdateInfo,
+  UpdateProgressPayload,
 } from '../types';
 
 declare global {
@@ -141,6 +143,8 @@ export const filexApi = {
         pinned: false,
         auto_hide_on_blur: true,
         active_shortcut: 'Option+Space',
+        indexing_deep: false,
+        app_version: '0.1.2',
       };
     }
     return invoke<RuntimeStatus>('get_runtime_status');
@@ -159,6 +163,44 @@ export const filexApi = {
   async onIndexReady(handler: (stats: IndexStats) => void): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
     return listen<IndexStats>('filex://index-ready', (ev) => handler(ev.payload));
+  },
+
+  async onIndexProgress(handler: (deepIndexing: boolean) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<boolean>('filex://index-progress', (ev) => handler(Boolean(ev.payload)));
+  },
+
+  async checkForUpdate(): Promise<UpdateInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        current_version: '0.1.2',
+        available: false,
+        latest_version: null,
+        notes: null,
+        pub_date: null,
+      };
+    }
+    return invoke<UpdateInfo>('check_for_update');
+  },
+
+  async downloadAndInstallUpdate(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('download_and_install_update');
+  },
+
+  async onUpdateAvailable(handler: (info: UpdateInfo) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<UpdateInfo>('filex://update-available', (ev) => handler(ev.payload));
+  },
+
+  async onUpdateProgress(handler: (progress: UpdateProgressPayload) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<UpdateProgressPayload>('filex://update-progress', (ev) => handler(ev.payload));
+  },
+
+  async onOpenUpdateCheck(handler: () => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen('filex://open-update-check', () => handler());
   },
 
   async getSuggestedRoots(): Promise<SuggestedRoot[]> {

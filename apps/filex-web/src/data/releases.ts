@@ -1,5 +1,5 @@
 export const REPO_URL = 'https://github.com/Panda2Chan/filex';
-export const RELEASE_TAG = 'v0.1.1';
+export const RELEASE_TAG = 'v0.1.2';
 export const RELEASE_URL = `${REPO_URL}/releases/tag/${RELEASE_TAG}`;
 export const AUTHOR_URL = 'https://github.com/Panda2Chan';
 
@@ -14,24 +14,24 @@ export interface ReleaseAsset {
 
 export const WINDOWS_ASSETS: ReleaseAsset[] = [
   {
-    name: 'FileX_0.1.1_x64-setup.exe',
+    name: 'FileX_0.1.2_x64-setup.exe',
     label: 'Windows 安装器 (NSIS · x64)',
-    size: '2.71 MB',
+    size: '2.7 MB',
     recommended: true,
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.1_x64-setup.exe`,
-    desc: '体积最小，一键向导安装，内置 WebView2 自动复用',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.2_x64-setup.exe`,
+    desc: '体积最小，支持内置一键发现更新与自动升级，内置 WebView2 自动复用',
   },
   {
-    name: 'FileX_0.1.1_x64_en-US.msi',
+    name: 'FileX_0.1.2_x64_en-US.msi',
     label: 'Windows 安装包 (MSI · x64)',
-    size: '4.00 MB',
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.1_x64_en-US.msi`,
+    size: '4.0 MB',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.2_x64_en-US.msi`,
     desc: '适合企业组策略与标准 MSI 静默部署场景',
   },
   {
     name: 'filex-cli-service-win64.zip',
     label: '免 UAC 后台服务 + CLI 工具包',
-    size: '1.73 MB',
+    size: '1.7 MB',
     url: `${REPO_URL}/releases/download/${RELEASE_TAG}/filex-cli-service-win64.zip`,
     desc: '含 filex-service.exe 与 filex.exe，支持全盘 $MFT 秒扫',
   },
@@ -39,12 +39,12 @@ export const WINDOWS_ASSETS: ReleaseAsset[] = [
 
 export const MACOS_ASSETS: ReleaseAsset[] = [
   {
-    name: 'FileX_0.1.1_aarch64.dmg',
+    name: 'FileX_0.1.2_aarch64.dmg',
     label: 'macOS 安装镜像 (Apple Silicon)',
-    size: '3.64 MB',
+    size: '3.6 MB',
     recommended: true,
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.1_aarch64.dmg`,
-    desc: '原生 ARM64 · 完整 Bundle Ad-Hoc 签名 · 后台隐藏 Dock 栏',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.2_aarch64.dmg`,
+    desc: '原生 ARM64 · 完整 Bundle 签名 · 内置一键自动更新与两阶段秒搜',
   },
   {
     name: 'filex-cli-service-macos-arm64.tar.gz',

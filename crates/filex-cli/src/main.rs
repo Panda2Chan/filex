@@ -54,6 +54,9 @@ enum Commands {
         limit: usize,
         #[arg(short, long, value_enum, default_value_t = CliSort::Relevance)]
         sort: CliSort,
+        /// 启用第一阶段快速剪枝模式（暂缓展开 node_modules / target 等依赖目录）
+        #[arg(long, default_value_t = false)]
+        fast: bool,
     },
     /// 查看磁盘分区与目录空间占比（WizTree 风格命令行视图）
     Storage {
@@ -113,9 +116,14 @@ fn main() -> Result<()> {
             query,
             limit,
             sort,
+            fast,
         } => {
             let scanner = SmartScanner;
-            let index = scanner.scan_roots(&[path])?;
+            let index = if fast {
+                scanner.scan_roots_fast(&[path])?
+            } else {
+                scanner.scan_roots(&[path])?
+            };
             let stats = index.stats();
             let resp = index.search(&SearchQuery {
                 raw: query.clone(),
