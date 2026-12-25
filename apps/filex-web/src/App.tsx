@@ -25,10 +25,10 @@ import {
 } from './data/releases';
 
 const METRICS = [
-  { value: '2.71 MB', label: 'Windows NSIS 安装器体积' },
+  { value: '4.54 MB', label: 'Windows 安装器（含内置后台服务）' },
   { value: '156 µs', label: '万级内存索引实测检索耗时' },
-  { value: '3.64 MB', label: 'macOS Apple Silicon DMG' },
-  { value: '27 / 27', label: '跨平台 Rust 核心单元测试' },
+  { value: '4.93 MB', label: 'macOS Apple Silicon DMG' },
+  { value: '31 / 31', label: '跨平台 Rust 核心单元测试' },
 ];
 
 const SYNTAX_EXAMPLES = [
@@ -64,8 +64,13 @@ const COMPARISON_ROWS = [
   },
   {
     feature: '安装包体积与后台资源占用',
-    filex: 'Rust + Tauri 2.0，安装包 2.71 MB',
+    filex: 'Rust + Tauri 2.0，4.54 MB 含内置后台服务，纯内存不落盘',
     legacy: 'Electron 类效率工具动辄 80~150 MB',
+  },
+  {
+    feature: '首开建索与彻底无痕卸载',
+    filex: '首秒先搜高频目录、后台逐盘静默扩盘；卸载自动清服务与配置，零残留',
+    legacy: '首次打开卡全盘扫盘，或卸载后残留系统服务、缓存库与目录垃圾',
   },
 ];
 
@@ -160,7 +165,7 @@ export function App() {
                 </h1>
 
                 <p className="text-base lg:text-[17px] text-[#525D6D] leading-relaxed max-w-[46ch]">
-                  基于 Rust 与 Tauri 2.0 打造的原生桌面检索工具。把秒级目录索引、应用解剖清理与磁盘 Treemap 融进 2.71 MB 安装包。
+                  基于 Rust 与 Tauri 2.0 打造的原生桌面检索工具。首秒可搜、后台静默全盘建索，将应用解剖清理、磁盘 Treemap 与内置免 UAC 服务融进 4.54 MB 安装包，卸载零残留。
                 </p>
 
                 <div className="space-y-3 pt-1">
@@ -232,14 +237,16 @@ export function App() {
               <div>
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#C2410C]">
                   <Zap className="w-4 h-4" />
-                  NTFS $MFT 零 syscall 直读 + USN 实时监听
+                  三阶段后台静默建索 + NTFS $MFT &amp; USN 直读
                 </div>
                 <h3 className="mt-2.5 text-xl font-semibold text-[#101418]">
-                  直接按“文件夹总体积”搜全盘，不再等逐层遍历
+                  首秒先搜常用目录，后台无感扩盘至全机磁盘
                 </h3>
                 <p className="mt-2 text-sm text-[#525D6D] leading-relaxed max-w-[58ch]">
-                  顺序批量解析 NTFS 引导扇区、USA 扇区尾与变长 Data Runs，几秒汇总百万节点目录大小；后续文件增删改或跨目录移动仅沿父链{' '}
-                  <code className="font-mono text-[#101418]">O(depth)</code> 刷新。
+                  首次打开 1 秒内立即可搜，随后后台按「数据盘优先、C 盘殿后」逐盘静默合并热更新；设置页一键启用内置{' '}
+                  <code className="font-mono text-[#101418]">filex-service</code> 后直读 NTFS{' '}
+                  <code className="font-mono text-[#101418]">$MFT</code> 与 USN 日志，文件变更沿父链{' '}
+                  <code className="font-mono text-[#101418]">O(depth)</code> 实时刷新。
                 </p>
               </div>
 
@@ -301,13 +308,13 @@ export function App() {
               <div>
                 <div className="inline-flex items-center gap-2 text-xs font-medium text-[#C2410C]">
                   <Keyboard className="w-4 h-4" />
-                  纯键盘闭环 · 多屏混合 DPI 跟随
+                  纯键盘闭环 · 自定义热键录制 · 单例防多开
                 </div>
                 <h3 className="mt-2.5 text-xl font-semibold text-[#101418]">
                   手不离键盘，大屏副屏指哪弹哪
                 </h3>
                 <p className="mt-2 text-sm text-[#525D6D] leading-relaxed">
-                  光标在哪块显示器就在哪块屏居中弹出，自动规避 Retina 与普通大屏缩放错位；后台隐藏 Dock 与任务栏，仅留菜单栏/托盘图标。
+                  内置统一设置中心，支持预设直选与自定义快捷键录制并持久化保存；多屏混合 DPI 光标跟随、全局单例防重复多开，后台隐藏 Dock 与任务栏。
                 </p>
               </div>
 
@@ -407,13 +414,11 @@ export function App() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-xs font-medium text-[#F6821F]">
                     <ShieldCheck className="w-4 h-4" />
-                    Windows 免 UAC 常驻全盘服务（管理员运行一次）
+                    Windows 内置极速全盘服务（设置页一键启用 · 卸载零残留）
                   </span>
                   <button
                     type="button"
-                    onClick={() =>
-                      copyCommand('filex-service.exe install --root C:\\ && sc start FileXIndexService')
-                    }
+                    onClick={() => copyCommand('filex-service.exe install')}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-[#1E242E] text-[#E6EAF0] hover:bg-[#2A3240] cursor-pointer"
                   >
                     {copiedCmd?.includes('filex-service') ? (
@@ -425,11 +430,12 @@ export function App() {
                   </button>
                 </div>
                 <pre className="text-xs font-mono text-[#D4DCE8] bg-[#0B0D11] border border-[#242A34] rounded p-3 overflow-x-auto">
-{`filex-service.exe install --root C:\\
-sc start FileXIndexService`}
+{`# 推荐：打开 FileX 设置 → 索引与后台 → 一键启用极速服务 (仅 1 次 UAC)
+# 命令行独立部署（自动发现全部本地磁盘并立即启动）：
+filex-service.exe install`}
                 </pre>
                 <p className="text-xs text-[#9AA4B2]">
-                  以 LocalSystem 权限静默托管 Named Pipe 索引服务，之后普通权限启动 FileX 永不弹 UAC。
+                  自动发现全部本地盘符并以 LocalSystem 权限静默托管 Named Pipe 索引服务，之后普通权限启动 FileX 永不弹 UAC；纯内存零落盘，卸载 FileX 时自动停止并彻底清除服务与全部配置缓存。
                 </p>
               </div>
 

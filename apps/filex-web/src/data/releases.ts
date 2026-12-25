@@ -1,5 +1,5 @@
 export const REPO_URL = 'https://github.com/Panda2Chan/filex';
-export const RELEASE_TAG = 'v0.1.3';
+export const RELEASE_TAG = 'v0.1.4';
 export const RELEASE_URL = `${REPO_URL}/releases/tag/${RELEASE_TAG}`;
 export const AUTHOR_URL = 'https://github.com/Panda2Chan';
 
@@ -14,42 +14,42 @@ export interface ReleaseAsset {
 
 export const WINDOWS_ASSETS: ReleaseAsset[] = [
   {
-    name: 'FileX_0.1.3_x64-setup.exe',
+    name: 'FileX_0.1.4_x64-setup.exe',
     label: 'Windows 安装器 (NSIS · x64)',
-    size: '2.7 MB',
+    size: '4.54 MB',
     recommended: true,
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.3_x64-setup.exe`,
-    desc: '体积最小，支持内置一键发现更新与自动升级，内置 WebView2 自动复用',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.4_x64-setup.exe`,
+    desc: '内置 filex-service 极速后台服务，支持一键启用 $MFT 秒扫、一键自动更新与零残留无痕卸载',
   },
   {
-    name: 'FileX_0.1.3_x64_en-US.msi',
+    name: 'FileX_0.1.4_x64_en-US.msi',
     label: 'Windows 安装包 (MSI · x64)',
-    size: '4.0 MB',
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.3_x64_en-US.msi`,
-    desc: '适合企业组策略与标准 MSI 静默部署场景',
+    size: '6.65 MB',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.4_x64_en-US.msi`,
+    desc: '内置 filex-service 后台服务，适合企业组策略与标准 MSI 静默部署场景',
   },
   {
     name: 'filex-cli-service-win64.zip',
-    label: '免 UAC 后台服务 + CLI 工具包',
-    size: '1.7 MB',
+    label: '免 UAC 后台服务 + CLI 独立包',
+    size: '1.76 MB',
     url: `${REPO_URL}/releases/download/${RELEASE_TAG}/filex-cli-service-win64.zip`,
-    desc: '含 filex-service.exe 与 filex.exe，支持全盘 $MFT 秒扫',
+    desc: '独立版 filex-service.exe 与 filex.exe，支持动态全盘发现与 NTFS $MFT 秒扫',
   },
 ];
 
 export const MACOS_ASSETS: ReleaseAsset[] = [
   {
-    name: 'FileX_0.1.3_aarch64.dmg',
+    name: 'FileX_0.1.4_aarch64.dmg',
     label: 'macOS 安装镜像 (Apple Silicon)',
-    size: '3.6 MB',
+    size: '4.93 MB',
     recommended: true,
-    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.3_aarch64.dmg`,
-    desc: '原生 ARM64 · 完整 Bundle 签名 · 内置一键自动更新与两阶段秒搜',
+    url: `${REPO_URL}/releases/download/${RELEASE_TAG}/FileX_0.1.4_aarch64.dmg`,
+    desc: '原生 ARM64 · 完整 Bundle 签名 · 内置设置中心、一键自动更新与渐进式静默秒搜',
   },
   {
     name: 'filex-cli-service-macos-arm64.tar.gz',
     label: 'macOS 守护服务 + CLI 工具包',
-    size: '1.51 MB',
+    size: '1.50 MB',
     url: `${REPO_URL}/releases/download/${RELEASE_TAG}/filex-cli-service-macos-arm64.tar.gz`,
     desc: '支持 Unix Socket 跨进程 IPC 与实时增量同步',
   },

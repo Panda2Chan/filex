@@ -402,7 +402,7 @@ export function SettingsModal({
             <Sliders className="w-4 h-4 text-[#38BDF8]" />
             <h3 className="text-sm font-semibold text-[#E6EAF0]">FileX 设置</h3>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#21252D] text-[#8A94A6]">
-              v{runtime?.app_version ?? '0.1.3'}
+              v{runtime?.app_version ?? '0.1.4'}
             </span>
           </div>
           {!updateInstalling && (
@@ -941,7 +941,7 @@ export function SettingsModal({
                     </div>
                   </div>
                   <span className="font-mono text-xs px-2 py-1 rounded bg-[#21252D] text-[#38BDF8] shrink-0">
-                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.3'}
+                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.4'}
                   </span>
                 </div>
 
