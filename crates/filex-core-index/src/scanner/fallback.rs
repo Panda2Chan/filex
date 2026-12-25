@@ -17,6 +17,8 @@ pub const ALWAYS_PRUNE_DIR_NAMES: &[&str] = &[
     ".hg",
     ".pnpm-store",
     ".trash",
+    "$recycle.bin",
+    "system volume information",
     ".spotlight-v100",
     ".fseventsd",
     ".temporaryitems",
@@ -24,7 +26,7 @@ pub const ALWAYS_PRUNE_DIR_NAMES: &[&str] = &[
     "deriveddata",
 ];
 
-/// 第一阶段首秒快速检索时暂缓展开的重型依赖/构建目录（目录节点保留可搜，第二阶段后台补全精确体积）
+/// 第一阶段首秒快速检索时暂缓展开的重型依赖/构建/系统组件目录（目录节点保留可搜，第二阶段后台补全精确体积）
 pub const FAST_SEARCH_EXTRA_PRUNE_DIR_NAMES: &[&str] = &[
     "node_modules",
     "target",
@@ -41,6 +43,8 @@ pub const FAST_SEARCH_EXTRA_PRUNE_DIR_NAMES: &[&str] = &[
     ".parcel-cache",
     ".svelte-kit",
     ".output",
+    "winsxs",
+    "softwaredistribution",
 ];
 
 /// 通用多线程目录扫描器

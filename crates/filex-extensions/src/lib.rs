@@ -132,6 +132,14 @@ impl CommandProvider for SystemActionProvider {
                 "",
                 &["pin", "top", "锁定", "置顶"][..],
             ),
+            (
+                "sys:settings",
+                "打开 FileX 设置（快捷键 / 索引策略 / 窗口行为）",
+                "自定义全局唤起快捷键、管理索引范围与后台静默扫描策略",
+                ActionKind::SwitchView,
+                "settings",
+                &["settings", "config", "shortcut", "hotkey", "设置", "快捷键", "偏好"][..],
+            ),
         ];
 
         let mut results = Vec::new();

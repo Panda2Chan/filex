@@ -164,11 +164,19 @@ export interface RuntimeStatus {
   watcher: WatcherStatus;
   pinned: boolean;
   auto_hide_on_blur: boolean;
+  index_all_volumes?: boolean;
+  background_deep_index?: boolean;
+  config_dir?: string | null;
   active_shortcut: string | null;
   active_shortcut_preset?: string | null;
   indexing_initial?: boolean;
   indexing_deep?: boolean;
   app_version?: string;
+}
+
+export interface ShortcutUpdateResult {
+  preset: string;
+  label: string;
 }
 
 export interface UpdateInfo {

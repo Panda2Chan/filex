@@ -8,14 +8,14 @@ import {
   Pin,
   Radio,
   Search,
+  Settings,
   X,
 } from 'lucide-react';
 import { AppsPane } from './components/AppsPane';
 import { BrandMark } from './components/BrandMark';
-import { IndexScopeModal } from './components/IndexScopeModal';
 import { SearchPane } from './components/SearchPane';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { StoragePane } from './components/StoragePane';
-import { UpdateModal } from './components/UpdateModal';
 import { filexApi, isTauriRuntime } from './lib/bridge';
 import { formatBytes, formatDurationUs } from './lib/format';
 import type {
@@ -51,23 +51,14 @@ export function App() {
   const [storagePath, setStoragePath] = useState<string | undefined>(undefined);
   const [indexing, setIndexing] = useState(false);
   const [deepIndexing, setDeepIndexing] = useState(false);
-  const [scopeModalOpen, setScopeModalOpen] = useState(false);
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('shortcuts');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [shortcutPresetIdx, setShortcutPresetIdx] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
-
-  const SHORTCUT_PRESETS = [
-    'alt+space',
-    'super+shift+space',
-    'alt+shift+space',
-    'ctrl+shift+space',
-    'alt+f',
-  ] as const;
 
   const inputRef = useRef<HTMLInputElement>(null);
   const queryRef = useRef(query);
@@ -117,51 +108,92 @@ export function App() {
       setStats(nextStats);
       setRuntime(nextRuntime);
       setDeepIndexing(Boolean(nextRuntime.indexing_deep));
-      if (nextRuntime.active_shortcut_preset) {
-        const idx = SHORTCUT_PRESETS.indexOf(
-          nextRuntime.active_shortcut_preset as (typeof SHORTCUT_PRESETS)[number],
-        );
-        if (idx >= 0) {
-          setShortcutPresetIdx(idx);
-        }
-      }
     } catch (err) {
       console.error(err);
     }
   }, []);
 
-  const handleTogglePin = useCallback(async () => {
-    const nextPinned = !(runtime?.pinned ?? false);
-    try {
-      const confirmed = await filexApi.setWindowPin(nextPinned);
-      setRuntime((prev) => (prev ? { ...prev, pinned: confirmed } : prev));
-      showToast(confirmed ? '已锁定悬浮窗（失焦不自动隐藏）' : '已解除锁定（失焦自动隐藏）');
-    } catch (err) {
-      showToast(`切换锁定失败: ${String(err)}`);
-    }
-  }, [runtime, showToast]);
+  const openSettings = useCallback(
+    (initialTab: SettingsTab = 'shortcuts') => {
+      setSettingsTab(initialTab);
+      setSettingsOpen(true);
+      void loadStats();
+    },
+    [loadStats],
+  );
 
-  const handleCycleShortcut = useCallback(async () => {
-    const activePreset = runtime?.active_shortcut_preset;
-    const currentIdx = activePreset
-      ? SHORTCUT_PRESETS.indexOf(activePreset as (typeof SHORTCUT_PRESETS)[number])
-      : shortcutPresetIdx;
-    const baseIdx = currentIdx >= 0 ? currentIdx : shortcutPresetIdx;
-    const nextIdx = (baseIdx + 1) % SHORTCUT_PRESETS.length;
-    setShortcutPresetIdx(nextIdx);
-    const preset = SHORTCUT_PRESETS[nextIdx];
-    try {
-      const label = await filexApi.setGlobalShortcut(preset);
+  const handleSetPin = useCallback(
+    async (nextPinned: boolean) => {
+      try {
+        const confirmed = await filexApi.setWindowPin(nextPinned);
+        setRuntime((prev) => (prev ? { ...prev, pinned: confirmed } : prev));
+        showToast(confirmed ? '已锁定悬浮窗（失焦不自动隐藏）' : '已解除锁定（失焦自动隐藏）');
+      } catch (err) {
+        showToast(`切换锁定失败: ${String(err)}`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleTogglePin = useCallback(async () => {
+    await handleSetPin(!(runtime?.pinned ?? false));
+  }, [handleSetPin, runtime?.pinned]);
+
+  const handleToggleAutoHide = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const confirmed = await filexApi.setAutoHideOnBlur(enabled);
+        setRuntime((prev) => (prev ? { ...prev, auto_hide_on_blur: confirmed } : prev));
+        showToast(confirmed ? '已开启失焦自动隐藏' : '已关闭失焦自动隐藏');
+      } catch (err) {
+        showToast(`保存窗口偏好失败: ${String(err)}`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleSetShortcut = useCallback(
+    async (preset: string) => {
+      const res = await filexApi.setGlobalShortcut(preset);
       setRuntime((prev) =>
         prev
-          ? { ...prev, active_shortcut: label, active_shortcut_preset: preset }
+          ? { ...prev, active_shortcut: res.label, active_shortcut_preset: res.preset }
           : prev,
       );
-      showToast(`全局唤起快捷键已切换为 ${label}（已保存）`);
+      showToast(`全局唤起快捷键已切换为 ${res.label}（已保存）`);
+      return res;
+    },
+    [showToast],
+  );
+
+  const handleUpdateIndexPrefs = useCallback(
+    async (indexAllVolumes: boolean, backgroundDeepIndex: boolean) => {
+      try {
+        const nextRuntime = await filexApi.setIndexPreferences(
+          indexAllVolumes,
+          backgroundDeepIndex,
+        );
+        setRuntime(nextRuntime);
+        void loadStats();
+        showToast(
+          indexAllVolumes
+            ? '已开启全盘自动静默索引，正在后台建立全部磁盘索引'
+            : '索引后台策略已保存',
+        );
+      } catch (err) {
+        showToast(`更新索引策略失败: ${String(err)}`);
+      }
+    },
+    [loadStats, showToast],
+  );
+
+  const handleOpenConfigDir = useCallback(async () => {
+    try {
+      await filexApi.openConfigDir();
     } catch (err) {
-      showToast(String(err));
+      showToast(`打开配置目录失败: ${String(err)}`);
     }
-  }, [runtime?.active_shortcut_preset, shortcutPresetIdx, showToast]);
+  }, [showToast]);
 
   const handleReconnectService = useCallback(async () => {
     try {
@@ -227,19 +259,25 @@ export function App() {
     }
   }, []);
 
-  const handleCheckUpdate = useCallback(async (openModal = true) => {
-    if (openModal) setUpdateModalOpen(true);
-    setUpdateChecking(true);
-    setUpdateError(null);
-    try {
-      const info = await filexApi.checkForUpdate();
-      setUpdateInfo(info);
-    } catch (err) {
-      setUpdateError(String(err));
-    } finally {
-      setUpdateChecking(false);
-    }
-  }, []);
+  const handleCheckUpdate = useCallback(
+    async (openModal = true) => {
+      if (openModal) {
+        setSettingsTab('about');
+        setSettingsOpen(true);
+      }
+      setUpdateChecking(true);
+      setUpdateError(null);
+      try {
+        const info = await filexApi.checkForUpdate();
+        setUpdateInfo(info);
+      } catch (err) {
+        setUpdateError(String(err));
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [],
+  );
 
   const handleInstallUpdate = useCallback(async () => {
     setUpdateInstalling(true);
@@ -432,9 +470,8 @@ export function App() {
   );
 
   const handleOpenScopeModal = useCallback(() => {
-    setScopeModalOpen(true);
-    void loadStats();
-  }, [loadStats]);
+    openSettings('indexing');
+  }, [openSettings]);
 
   const handleApplyIndexRoots = useCallback(
     async (roots: string[]) => {
@@ -443,7 +480,7 @@ export function App() {
         const nextStats = await filexApi.reindexPaths(roots);
         setStats(nextStats);
         setRuntime((prev) => (prev ? { ...prev, indexing_initial: false } : prev));
-        setScopeModalOpen(false);
+        setSettingsOpen(false);
         await runSearch(query, sortBy);
         if (view === 'storage') {
           setStoragePath(undefined);
@@ -543,7 +580,10 @@ export function App() {
           await handleCopy(cmd.copy_text ?? cmd.action_target);
           break;
         case 'switch_view':
-          if (cmd.action_target === 'storage' || cmd.action_target === 'apps') {
+          if (cmd.action_target === 'settings') {
+            openSettings('shortcuts');
+            setQuery('');
+          } else if (cmd.action_target === 'storage' || cmd.action_target === 'apps') {
             setView(cmd.action_target);
             setQuery('');
           }
@@ -574,10 +614,10 @@ export function App() {
           break;
       }
     },
-    [handleCopy, handleOpen, handleTogglePin, showToast, stats],
+    [handleCopy, handleOpen, handleTogglePin, openSettings, showToast, stats],
   );
 
-  // 全键盘流导航（屏蔽中文 IME 选词组合态，贯通直达应用/计算器/文件/空间钻取）
+  // 全键盘流导航（屏蔽中文 IME 选词组合态；设置弹窗打开时让出键盘控制权）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) {
@@ -585,6 +625,16 @@ export function App() {
       }
 
       const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key === ',') {
+        e.preventDefault();
+        openSettings('shortcuts');
+        return;
+      }
+
+      if (settingsOpen) {
+        return;
+      }
+
       const viewMod = mod || e.altKey;
       const isTypingInInput =
         document.activeElement instanceof HTMLInputElement ||
@@ -741,6 +791,8 @@ export function App() {
     apps,
     storage,
     selectedIdx,
+    settingsOpen,
+    openSettings,
     handleOpen,
     handleReveal,
     handleCopy,
@@ -822,6 +874,18 @@ export function App() {
 
         <button
           type="button"
+          onClick={() => openSettings('shortcuts')}
+          className="p-1.5 rounded text-[#7A8599] hover:text-[#E6EAF0] hover:bg-[#242830] transition-colors cursor-pointer shrink-0 relative"
+          title={`打开设置 (${modLabel},)`}
+        >
+          <Settings className="w-3.5 h-3.5" />
+          {updateInfo?.available && (
+            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#38BDF8]" />
+          )}
+        </button>
+
+        <button
+          type="button"
           onClick={() => void handleTogglePin()}
           className={`p-1.5 rounded transition-colors cursor-pointer shrink-0 ${
             runtime?.pinned
@@ -899,7 +963,7 @@ export function App() {
           {updateInfo?.available && updateInfo.latest_version && (
             <button
               type="button"
-              onClick={() => setUpdateModalOpen(true)}
+              onClick={() => openSettings('about')}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8]/15 text-[#38BDF8] border border-[#38BDF8]/40 hover:bg-[#38BDF8]/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title="点击一键下载安装并重启到最新版本"
             >
@@ -993,8 +1057,8 @@ export function App() {
         <div className="flex items-center gap-2 min-w-0 overflow-hidden">
           <button
             type="button"
-            onClick={() => void handleCycleShortcut()}
-            title="点击切换全局唤起快捷键（避开与其他启动器冲突，自动保存）"
+            onClick={() => openSettings('shortcuts')}
+            title="点击打开快捷键设置（支持预设直选与自定义录制）"
             className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
             <kbd
@@ -1002,7 +1066,7 @@ export function App() {
                 runtime?.active_shortcut ? 'text-[#38BDF8]' : 'text-[#F59E0B]'
               }`}
             >
-              {runtime?.active_shortcut ?? '热键被占用·点击切换'}
+              {runtime?.active_shortcut ?? '热键未生效·点击设置'}
             </kbd>
             <span className="hidden min-[740px]:inline">显隐</span>
           </button>
@@ -1109,26 +1173,29 @@ export function App() {
         </div>
       </footer>
 
-      {scopeModalOpen && (
-        <IndexScopeModal
-          currentRoots={stats?.roots ?? []}
+      {settingsOpen && (
+        <SettingsModal
+          initialTab={settingsTab}
+          isMac={isMac}
+          runtime={runtime}
+          stats={stats}
           indexing={indexing}
-          onClose={() => setScopeModalOpen(false)}
-          onApply={handleApplyIndexRoots}
-        />
-      )}
-
-      {updateModalOpen && (
-        <UpdateModal
-          currentVersion={runtime?.app_version ?? '0.1.3'}
+          deepIndexing={deepIndexing}
           updateInfo={updateInfo}
-          checking={updateChecking}
-          installing={updateInstalling}
-          progress={updateProgress}
-          error={updateError}
-          onClose={() => setUpdateModalOpen(false)}
-          onRecheck={() => handleCheckUpdate(true)}
-          onInstall={handleInstallUpdate}
+          updateChecking={updateChecking}
+          updateInstalling={updateInstalling}
+          updateProgress={updateProgress}
+          updateError={updateError}
+          onClose={() => setSettingsOpen(false)}
+          onSetShortcut={handleSetShortcut}
+          onApplyIndexRoots={handleApplyIndexRoots}
+          onUpdateIndexPrefs={handleUpdateIndexPrefs}
+          onToggleAutoHide={handleToggleAutoHide}
+          onTogglePin={handleSetPin}
+          onReconnectService={handleReconnectService}
+          onOpenConfigDir={handleOpenConfigDir}
+          onCheckUpdate={() => handleCheckUpdate(false)}
+          onInstallUpdate={handleInstallUpdate}
         />
       )}
     </div>

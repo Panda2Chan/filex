@@ -1,0 +1,938 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  FolderPlus,
+  FolderSearch,
+  HardDrive,
+  Info,
+  Keyboard,
+  Radio,
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { filexApi } from '../lib/bridge';
+import { formatBytes } from '../lib/format';
+import type {
+  IndexStats,
+  RuntimeStatus,
+  SuggestedRoot,
+  UpdateInfo,
+  UpdateProgressPayload,
+} from '../types';
+import { BrandMark } from './BrandMark';
+
+export type SettingsTab = 'shortcuts' | 'indexing' | 'general' | 'about';
+
+interface SettingsModalProps {
+  initialTab: SettingsTab;
+  isMac: boolean;
+  runtime: RuntimeStatus | null;
+  stats: IndexStats | null;
+  indexing: boolean;
+  deepIndexing: boolean;
+  updateInfo: UpdateInfo | null;
+  updateChecking: boolean;
+  updateInstalling: boolean;
+  updateProgress: UpdateProgressPayload | null;
+  updateError: string | null;
+  onClose: () => void;
+  onSetShortcut: (preset: string) => Promise<{ preset: string; label: string }>;
+  onApplyIndexRoots: (roots: string[]) => Promise<void>;
+  onUpdateIndexPrefs: (indexAllVolumes: boolean, backgroundDeepIndex: boolean) => Promise<void>;
+  onToggleAutoHide: (enabled: boolean) => Promise<void>;
+  onTogglePin: (pinned: boolean) => Promise<void>;
+  onReconnectService: () => Promise<void>;
+  onOpenConfigDir: () => Promise<void>;
+  onCheckUpdate: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+}
+
+interface PresetOption {
+  preset: string;
+  label: string;
+  hint?: string;
+}
+
+function cleanDisplayPath(raw: string): string {
+  const s = raw.trim();
+  if (s.startsWith('\\\\?\\UNC\\')) return `\\\\${s.slice(8)}`;
+  if (s.startsWith('\\\\?\\')) return s.slice(4);
+  return s;
+}
+
+function normalizeRootKey(raw: string): string {
+  let s = cleanDisplayPath(raw);
+  if (/^[a-zA-Z]:/.test(s)) {
+    s = s.replace(/\//g, '\\').toLowerCase();
+    while (s.length > 3 && s.endsWith('\\')) s = s.slice(0, -1);
+    if (s.length === 2 && s.endsWith(':')) s = `${s}\\`;
+    return s;
+  }
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
+}
+
+function dedupCleanPaths(paths: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of paths) {
+    const clean = cleanDisplayPath(raw);
+    if (!clean) continue;
+    const key = normalizeRootKey(clean);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(clean);
+    }
+  }
+  return result;
+}
+
+function mapKeyboardCodeToToken(code: string): { token: string; display: string; isFn: boolean } | null {
+  if (code === 'Space') return { token: 'space', display: 'Space', isFn: false };
+  if (code === 'Tab') return { token: 'tab', display: 'Tab', isFn: false };
+  if (code === 'Backquote') return { token: 'backquote', display: '`', isFn: false };
+  if (code === 'Minus') return { token: 'minus', display: '-', isFn: false };
+  if (code === 'Equal') return { token: 'equal', display: '=', isFn: false };
+  if (code === 'BracketLeft') return { token: 'bracketleft', display: '[', isFn: false };
+  if (code === 'BracketRight') return { token: 'bracketright', display: ']', isFn: false };
+  if (code === 'Backslash') return { token: 'backslash', display: '\\', isFn: false };
+  if (code === 'Semicolon') return { token: 'semicolon', display: ';', isFn: false };
+  if (code === 'Quote') return { token: 'quote', display: "'", isFn: false };
+  if (code === 'Comma') return { token: 'comma', display: ',', isFn: false };
+  if (code === 'Period') return { token: 'period', display: '.', isFn: false };
+  if (code === 'Slash') return { token: 'slash', display: '/', isFn: false };
+  if (/^Key[A-Z]$/.test(code)) {
+    const ch = code.slice(3);
+    return { token: ch.toLowerCase(), display: ch, isFn: false };
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    const d = code.slice(5);
+    return { token: d, display: d, isFn: false };
+  }
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    return { token: code.toLowerCase(), display: code, isFn: true };
+  }
+  return null;
+}
+
+function ToggleRow({
+  title,
+  description,
+  checked,
+  disabled,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 rounded-md border border-[#272B33] bg-[#14161A] px-3.5 py-2.5">
+      <div className="min-w-0 flex-1">
+        <div className="text-xs font-medium text-[#E6EAF0]">{title}</div>
+        <p className="text-[11px] text-[#7A8599] mt-0.5 leading-relaxed">{description}</p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-45 ${
+          checked ? 'bg-[#38BDF8]' : 'bg-[#2B313C]'
+        }`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 rounded-full bg-[#0E1319] transition-transform ${
+            checked ? 'translate-x-4.5' : 'translate-x-1'
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
+
+export function SettingsModal({
+  initialTab,
+  isMac,
+  runtime,
+  stats,
+  indexing,
+  deepIndexing,
+  updateInfo,
+  updateChecking,
+  updateInstalling,
+  updateProgress,
+  updateError,
+  onClose,
+  onSetShortcut,
+  onApplyIndexRoots,
+  onUpdateIndexPrefs,
+  onToggleAutoHide,
+  onTogglePin,
+  onReconnectService,
+  onOpenConfigDir,
+  onCheckUpdate,
+  onInstallUpdate,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [recording, setRecording] = useState(false);
+  const [shortcutBusy, setShortcutBusy] = useState(false);
+  const [shortcutFeedback, setShortcutFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const [selectedRoots, setSelectedRoots] = useState<string[]>(() =>
+    dedupCleanPaths(stats?.roots ?? []),
+  );
+  const [suggested, setSuggested] = useState<SuggestedRoot[]>([]);
+  const [customPath, setCustomPath] = useState('');
+  const [prefsBusy, setPrefsBusy] = useState(false);
+  const userEditedRootsRef = useRef(false);
+
+  const presets: PresetOption[] = isMac
+    ? [
+        { preset: 'alt+space', label: 'Option+Space', hint: '默认推荐' },
+        { preset: 'alt+shift+space', label: 'Option+Shift+Space', hint: '防冲突' },
+        { preset: 'ctrl+shift+space', label: 'Ctrl+Shift+Space' },
+        { preset: 'super+shift+space', label: 'Cmd+Shift+Space' },
+        { preset: 'alt+f', label: 'Option+F' },
+        { preset: 'alt+q', label: 'Option+Q' },
+      ]
+    : [
+        { preset: 'alt+space', label: 'Alt+Space', hint: '默认推荐' },
+        { preset: 'alt+shift+space', label: 'Alt+Shift+Space', hint: '防冲突推荐' },
+        { preset: 'ctrl+shift+space', label: 'Ctrl+Shift+Space' },
+        { preset: 'ctrl+alt+space', label: 'Ctrl+Alt+Space' },
+        { preset: 'alt+f', label: 'Alt+F' },
+        { preset: 'alt+q', label: 'Alt+Q' },
+        { preset: 'ctrl+alt+f', label: 'Ctrl+Alt+F' },
+      ];
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (!userEditedRootsRef.current) {
+      setSelectedRoots(dedupCleanPaths(stats?.roots ?? []));
+    }
+  }, [stats?.roots]);
+
+  useEffect(() => {
+    void filexApi.getSuggestedRoots().then(setSuggested).catch(console.error);
+  }, []);
+
+  const applyShortcut = async (preset: string) => {
+    setShortcutBusy(true);
+    setShortcutFeedback(null);
+    try {
+      const res = await onSetShortcut(preset);
+      setShortcutFeedback({
+        kind: 'ok',
+        text: `已切换为 ${res.label} 并自动保存，重启后继续生效`,
+      });
+    } catch (err) {
+      setShortcutFeedback({
+        kind: 'err',
+        text: String(err),
+      });
+    } finally {
+      setShortcutBusy(false);
+    }
+  };
+
+  // 自定义快捷键键盘录制（捕获阶段拦截，避免触发主界面导航热键）
+  useEffect(() => {
+    if (!recording) return;
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setRecording(false);
+        return;
+      }
+
+      if (['Control', 'Shift', 'Alt', 'Meta', 'OS'].includes(e.key)) {
+        return;
+      }
+
+      const mapped = mapKeyboardCodeToToken(e.code);
+      if (!mapped) {
+        setShortcutFeedback({
+          kind: 'err',
+          text: `暂不支持按键 ${e.code}，请使用字母、数字、Space、符号键或 F1–F12`,
+        });
+        return;
+      }
+
+      const hasAnyMod = e.ctrlKey || e.altKey || e.shiftKey || e.metaKey;
+      if (!hasAnyMod && !mapped.isFn) {
+        setShortcutFeedback({
+          kind: 'err',
+          text: '普通按键需要搭配 Ctrl / Alt / Shift 修饰键（或直接按 F1–F12 功能键）',
+        });
+        return;
+      }
+
+      const parts: string[] = [];
+      if (e.ctrlKey) parts.push('ctrl');
+      if (e.altKey) parts.push('alt');
+      if (e.shiftKey) parts.push('shift');
+      if (e.metaKey) parts.push('super');
+      parts.push(mapped.token);
+
+      setRecording(false);
+      void applyShortcut(parts.join('+'));
+    };
+
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    return () => window.removeEventListener('keydown', onCaptureKeyDown, true);
+  }, [recording]);
+
+  // 非录制状态下按 Esc 关闭设置弹窗
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !recording && !updateInstalling) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onEsc, true);
+    return () => window.removeEventListener('keydown', onEsc, true);
+  }, [onClose, recording, updateInstalling]);
+
+  const isRootSelected = (path: string) => {
+    const key = normalizeRootKey(path);
+    return selectedRoots.some((p) => normalizeRootKey(p) === key);
+  };
+
+  const toggleRoot = (path: string) => {
+    userEditedRootsRef.current = true;
+    const clean = cleanDisplayPath(path);
+    const key = normalizeRootKey(clean);
+    setSelectedRoots((prev) =>
+      prev.some((p) => normalizeRootKey(p) === key)
+        ? prev.filter((p) => normalizeRootKey(p) !== key)
+        : [...prev, clean],
+    );
+  };
+
+  const handleSelectAllDisks = () => {
+    const diskPaths = suggested
+      .filter((s) => /^[a-zA-Z]:\\?$/.test(s.path.trim()))
+      .map((s) => s.path);
+    if (diskPaths.length === 0) return;
+    userEditedRootsRef.current = true;
+    setSelectedRoots((prev) => dedupCleanPaths([...prev, ...diskPaths]));
+  };
+
+  const handleAddCustomRoot = (e: React.FormEvent) => {
+    e.preventDefault();
+    const p = cleanDisplayPath(customPath);
+    if (!p) return;
+    userEditedRootsRef.current = true;
+    const key = normalizeRootKey(p);
+    setSelectedRoots((prev) =>
+      prev.some((x) => normalizeRootKey(x) === key) ? prev : [...prev, p],
+    );
+    setCustomPath('');
+  };
+
+  const handleToggleIndexPref = async (nextAllVolumes: boolean, nextDeep: boolean) => {
+    setPrefsBusy(true);
+    try {
+      await onUpdateIndexPrefs(nextAllVolumes, nextDeep);
+      if (nextAllVolumes) {
+        userEditedRootsRef.current = false;
+      }
+    } finally {
+      setPrefsBusy(false);
+    }
+  };
+
+  const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'shortcuts', label: '快捷键', icon: <Keyboard className="w-3.5 h-3.5 shrink-0" /> },
+    { id: 'indexing', label: '索引与后台', icon: <FolderSearch className="w-3.5 h-3.5 shrink-0" /> },
+    { id: 'general', label: '常规与窗口', icon: <Sliders className="w-3.5 h-3.5 shrink-0" /> },
+    { id: 'about', label: '关于与更新', icon: <Info className="w-3.5 h-3.5 shrink-0" /> },
+  ];
+
+  const activePreset = runtime?.active_shortcut_preset ?? null;
+  const hasUpdate = Boolean(updateInfo?.available && updateInfo.latest_version);
+  const updatePct = updateProgress?.percent ?? 0;
+  const modLabel = isMac ? '⌘' : 'Ctrl+';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-3 sm:p-4"
+      onClick={() => {
+        if (!updateInstalling && !recording) onClose();
+      }}
+    >
+      <div
+        className="w-full max-w-[680px] h-[min(560px,86vh)] rounded-lg bg-[#181B20] border border-[#2D333E] shadow-2xl overflow-hidden flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 顶栏 */}
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[#272B33] bg-[#14161A] shrink-0">
+          <div className="flex items-center gap-2">
+            <Sliders className="w-4 h-4 text-[#38BDF8]" />
+            <h3 className="text-sm font-semibold text-[#E6EAF0]">FileX 设置</h3>
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#21252D] text-[#8A94A6]">
+              v{runtime?.app_version ?? '0.1.3'}
+            </span>
+          </div>
+          {!updateInstalling && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1 rounded text-[#7A8599] hover:text-[#E6EAF0] hover:bg-[#242830] cursor-pointer"
+              title="关闭设置 (Esc)"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {/* 主体：左侧分组导航 + 右侧配置内容 */}
+        <div className="flex flex-col sm:flex-row flex-1 min-h-0 overflow-hidden">
+          <aside className="flex sm:flex-col gap-1 p-2 sm:w-[152px] shrink-0 border-b sm:border-b-0 sm:border-r border-[#272B33] bg-[#14161A]/70 overflow-x-auto sm:overflow-y-auto">
+            {navItems.map((item) => {
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setRecording(false);
+                    setTab(item.id);
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 rounded text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#21252D] text-[#E6EAF0] font-medium border border-[#38BDF8]/35'
+                      : 'text-[#8A94A6] hover:text-[#E6EAF0] hover:bg-[#1B1F27] border border-transparent'
+                  }`}
+                >
+                  <span className={active ? 'text-[#38BDF8]' : 'text-[#7A8599]'}>{item.icon}</span>
+                  <span>{item.label}</span>
+                  {item.id === 'about' && hasUpdate && (
+                    <span className="ml-auto w-1.5 h-1.5 rounded-full bg-[#38BDF8] shrink-0" />
+                  )}
+                </button>
+              );
+            })}
+          </aside>
+
+          <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-4">
+            {/* Tab 1: 全局快捷键 */}
+            {tab === 'shortcuts' && (
+              <div className="space-y-4">
+                <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-medium text-[#E6EAF0]">全局唤起 / 隐藏快捷键</div>
+                      <p className="text-[11px] text-[#7A8599] mt-0.5">
+                        任意窗口下按下该组合键即可瞬间弹出或隐藏 FileX，修改后自动保存
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded font-mono text-xs border shrink-0 ${
+                        runtime?.active_shortcut
+                          ? 'bg-[#38BDF8]/15 text-[#38BDF8] border-[#38BDF8]/40'
+                          : 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/40'
+                      }`}
+                    >
+                      {runtime?.active_shortcut ?? '未生效'}
+                    </span>
+                  </div>
+
+                  {/* 自定义录制 */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={shortcutBusy}
+                      onClick={() => {
+                        setShortcutFeedback(null);
+                        setRecording((r) => !r);
+                      }}
+                      className={`flex-1 min-w-[200px] px-3 py-2 rounded text-xs font-medium border transition-colors cursor-pointer text-center ${
+                        recording
+                          ? 'bg-[#38BDF8]/20 text-[#38BDF8] border-[#38BDF8] animate-pulse'
+                          : 'bg-[#1D222B] text-[#E6EAF0] border-[#2F3643] hover:border-[#38BDF8]/60'
+                      }`}
+                    >
+                      {recording
+                        ? '请直接按下目标组合键（如 Alt+Q / Ctrl+Alt+Space / F8，Esc 取消）...'
+                        : '点击录制自定义快捷键'}
+                    </button>
+                    {recording && (
+                      <button
+                        type="button"
+                        onClick={() => setRecording(false)}
+                        className="px-2.5 py-2 rounded text-xs bg-[#21252D] text-[#B6C0D0] border border-[#2D333E] hover:text-[#E6EAF0] cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    )}
+                  </div>
+
+                  {shortcutFeedback && (
+                    <div
+                      className={`flex items-start gap-2 rounded px-3 py-2 text-[11px] leading-relaxed border ${
+                        shortcutFeedback.kind === 'ok'
+                          ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                          : 'bg-[#F59E0B]/10 border-[#F59E0B]/40 text-[#FCD34D]'
+                      }`}
+                    >
+                      {shortcutFeedback.kind === 'ok' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      )}
+                      <span>{shortcutFeedback.text}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 推荐预设直选（避开系统占用的 Win+Shift+Space） */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-[#8A94A6]">常用推荐预设（点击即切）</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {presets.map((item) => {
+                      const isActive = activePreset === item.preset;
+                      return (
+                        <button
+                          key={item.preset}
+                          type="button"
+                          disabled={shortcutBusy}
+                          onClick={() => {
+                            setRecording(false);
+                            void applyShortcut(item.preset);
+                          }}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded border text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                            isActive
+                              ? 'bg-[#1D2836] border-[#38BDF8]/70 text-[#E6EAF0]'
+                              : 'bg-[#14161A] border-[#272B33] text-[#CBD5E1] hover:border-[#3A4352]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-mono font-medium truncate">{item.label}</div>
+                            {item.hint && (
+                              <div className="text-[10px] text-[#7A8599] mt-0.5">{item.hint}</div>
+                            )}
+                          </div>
+                          {isActive && <Check className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 应用内快捷键速查 */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-[#8A94A6]">应用内快捷操作</div>
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    {[
+                      [`${modLabel}1 / 2 / 3`, '切换全局搜索 / 应用 / 磁盘视图'],
+                      [`${modLabel},`, '打开设置界面'],
+                      ['↑ / ↓', '上下切换选中条目'],
+                      ['Enter', '打开文件 / 启动直达应用'],
+                      ['Tab', '定位文件 / 解剖应用 / 钻取目录'],
+                      [`${modLabel}Shift+C`, '复制完整路径或结果'],
+                    ].map(([k, desc]) => (
+                      <div
+                        key={k}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#14161A] border border-[#272B33]/80"
+                      >
+                        <span className="text-[#8A94A6] truncate">{desc}</span>
+                        <kbd className="font-mono text-[10px] text-[#CBD5E1] bg-[#1E232B] px-1.5 py-0.5 rounded shrink-0">
+                          {k}
+                        </kbd>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Tab 2: 索引与后台扫描 */}
+            {tab === 'indexing' && (
+              <div className="space-y-4">
+                {/* 实时索引状态总览 */}
+                <div className="rounded-md border border-[#272B33] bg-[#14161A] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 text-[#CBD5E1] tabular-nums">
+                    <HardDrive className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                    <span>
+                      已索引 <strong>{stats?.roots.length ?? 0}</strong> 个目录 ·{' '}
+                      <strong>{(stats?.total_entries ?? 0).toLocaleString()}</strong> 项 ·{' '}
+                      <strong>{formatBytes(stats?.total_size ?? 0)}</strong>
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#1E232B] text-[#8A94A6]">
+                    {runtime?.indexing_initial
+                      ? '后台首扫中...'
+                      : deepIndexing
+                        ? '后台深度补全中...'
+                        : stats?.scanner_backend ?? 'embedded'}
+                  </span>
+                </div>
+
+                {/* 后台静默建索策略开关 */}
+                <div className="space-y-2">
+                  <ToggleRow
+                    title="启动时自动静默索引全部本地磁盘"
+                    description={
+                      isMac
+                        ? '开启后每次启动自动扫描主目录常用文件夹与应用程序，无需手动维护目录列表。'
+                        : '开启后每次启动自动在后台静默扫描所有本地盘符（如 C:\\、D:\\、E:\\）；开启瞬间也会立即触发后台建索，不阻塞界面使用。'
+                    }
+                    checked={Boolean(runtime?.index_all_volumes)}
+                    disabled={prefsBusy}
+                    onChange={(next) =>
+                      void handleToggleIndexPref(next, runtime?.background_deep_index ?? true)
+                    }
+                  />
+                  <ToggleRow
+                    title="后台静默深度补全目录体积（第二阶段）"
+                    description="第一阶段先暂缓展开 node_modules、target、WinSxS 等海量目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。"
+                    checked={runtime?.background_deep_index ?? true}
+                    disabled={prefsBusy}
+                    onChange={(next) =>
+                      void handleToggleIndexPref(Boolean(runtime?.index_all_volumes), next)
+                    }
+                  />
+                </div>
+
+                {/* 常用位置一键勾选 */}
+                {suggested.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#8A94A6]">
+                        索引目录范围（一键勾选）
+                      </span>
+                      {!isMac && (
+                        <button
+                          type="button"
+                          onClick={handleSelectAllDisks}
+                          className="text-[11px] text-[#38BDF8] hover:underline cursor-pointer"
+                        >
+                          一键全选所有磁盘
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {suggested.map((item) => {
+                        const checked = isRootSelected(item.path);
+                        return (
+                          <button
+                            key={item.path}
+                            type="button"
+                            onClick={() => toggleRoot(item.path)}
+                            className={`text-left px-2.5 py-2 rounded border transition-colors cursor-pointer flex items-center gap-2 ${
+                              checked
+                                ? 'bg-[#1D2836] border-[#38BDF8]/60 text-[#E6EAF0]'
+                                : 'bg-[#14161A] border-[#272B33] text-[#94A3B8] hover:border-[#3A414E]'
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                checked
+                                  ? 'bg-[#38BDF8] border-[#38BDF8] text-[#0E1319]'
+                                  : 'border-[#3E4654]'
+                              }`}
+                            >
+                              {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium truncate">{item.label}</div>
+                              <div className="text-[10px] font-mono text-[#687385] truncate">
+                                {item.path}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 自定义路径 */}
+                <form onSubmit={handleAddCustomRoot} className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[#8A94A6]">添加自定义路径</div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={customPath}
+                      onChange={(e) => setCustomPath(e.target.value)}
+                      placeholder={
+                        isMac
+                          ? '输入目录路径（如 /Users/你的用户名/code）'
+                          : '输入盘符或目录路径（如 E:\\code 或 D:\\）'
+                      }
+                      className="flex-1 px-2.5 py-1.5 text-xs rounded bg-[#14161A] border border-[#272B33] text-[#E6EAF0] placeholder:text-[#5F697A] focus:outline-none focus:border-[#38BDF8]"
+                    />
+                    <button
+                      type="submit"
+                      className="flex items-center gap-1 px-3 py-1.5 rounded text-xs bg-[#21252D] text-[#E6EAF0] border border-[#2D323C] hover:border-[#38BDF8]/60 cursor-pointer shrink-0"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5 text-[#38BDF8]" />
+                      添加
+                    </button>
+                  </div>
+                </form>
+
+                {/* 已选目录 + 保存重建 */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[#8A94A6]">
+                      当前已选目录 ({selectedRoots.length})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={indexing || selectedRoots.length === 0}
+                      onClick={() => void onApplyIndexRoots(selectedRoots)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-[#38BDF8] text-[#0E1319] hover:bg-[#56C8FA] disabled:opacity-40 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${indexing ? 'animate-spin' : ''}`} />
+                      {indexing ? '正在扫描...' : '保存并立即重建索引'}
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {selectedRoots.length === 0 ? (
+                      <div className="px-2.5 py-2 rounded bg-[#14161A] border border-[#272B33] text-[11px] text-[#687385]">
+                        请至少勾选或添加一个目录
+                      </div>
+                    ) : (
+                      selectedRoots.map((p) => (
+                        <div
+                          key={p}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#14161A] border border-[#272B33] text-[11px]"
+                        >
+                          <span className="font-mono text-[#CBD5E1] truncate">{p}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleRoot(p)}
+                            className="text-[#7A8599] hover:text-[#F59E0B] cursor-pointer shrink-0"
+                            title="移除该目录"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Tab 3: 常规与窗口 */}
+            {tab === 'general' && (
+              <div className="space-y-3">
+                <ToggleRow
+                  title="失去焦点时自动隐藏悬浮窗"
+                  description="像 Spotlight / Raycast 一样，点击其他应用窗口时自动隐藏到系统托盘（置顶锁定时不隐藏）。"
+                  checked={runtime?.auto_hide_on_blur ?? true}
+                  onChange={(next) => void onToggleAutoHide(next)}
+                />
+
+                <ToggleRow
+                  title="窗口始终置顶锁定"
+                  description="锁定后 FileX 将保持在最前端且失焦不自动隐藏，方便对照清理文件或分析磁盘。"
+                  checked={runtime?.pinned ?? false}
+                  onChange={(next) => void onTogglePin(next)}
+                />
+
+                {/* 后台常驻服务连接状态 */}
+                <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          runtime?.service_connected ? 'bg-emerald-400' : 'bg-[#38BDF8]'
+                        }`}
+                      />
+                      <span className="text-xs font-medium text-[#E6EAF0]">
+                        {runtime?.service_connected
+                          ? '已连接 FileX 后台常驻服务 (IPC)'
+                          : '当前使用内置引擎（进程内纯内存索引）'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onReconnectService()}
+                      className="px-2.5 py-1 rounded text-[11px] bg-[#21252D] text-[#E6EAF0] border border-[#2D323C] hover:border-[#38BDF8]/60 cursor-pointer shrink-0"
+                    >
+                      重新探测
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-[#7A8599] space-y-1">
+                    <div className="font-mono text-[10.5px] text-[#94A3B8] break-all">
+                      IPC 端点：{runtime?.ipc_endpoint ?? '未初始化'}
+                    </div>
+                    {runtime?.watcher.active && (
+                      <div className="flex items-center gap-1 text-emerald-300/90">
+                        <Radio className="w-3 h-3" />
+                        增量监听：{runtime.watcher.backend}（已同步 {runtime.watcher.events_applied} 条）
+                      </div>
+                    )}
+                    <p className="leading-relaxed">
+                      提示：内置引擎重启后会在后台自动静默重扫；如需免 UAC 弹窗直读 NTFS $MFT 秒扫全盘与 USN
+                      实时增量监听，可部署配套的 <code className="text-[#CBD5E1]">filex-service</code>。
+                    </p>
+                  </div>
+                </div>
+
+                {/* 配置目录与数据说明 */}
+                <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-[#E6EAF0]">本地配置目录</div>
+                    <p className="text-[10.5px] font-mono text-[#7A8599] truncate mt-0.5">
+                      {runtime?.config_dir || '%APPDATA%\\FileX'}
+                    </p>
+                    <p className="text-[11px] text-[#687385] mt-1">
+                      仅保存 settings.json 与 frecency.json（索引常驻内存不落盘），NSIS 卸载勾选清除数据时会自动删干净。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onOpenConfigDir()}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] bg-[#21252D] text-[#E6EAF0] border border-[#2D323C] hover:border-[#38BDF8]/60 cursor-pointer shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
+                    打开目录
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Tab 4: 关于与更新 */}
+            {tab === 'about' && (
+              <div className="space-y-3.5 text-xs">
+                <div className="rounded-md border border-[#272B33] bg-[#14161A] p-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <BrandMark className="w-9 h-9 shrink-0" />
+                    <div>
+                      <div className="text-sm font-semibold text-[#E6EAF0]">FileX</div>
+                      <p className="text-[11px] text-[#8A94A6] mt-0.5">
+                        Rust + Tauri 2.0 本地极速文件检索、应用关键文件检视与磁盘空间分析工具
+                      </p>
+                    </div>
+                  </div>
+                  <span className="font-mono text-xs px-2 py-1 rounded bg-[#21252D] text-[#38BDF8] shrink-0">
+                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.3'}
+                  </span>
+                </div>
+
+                {updateChecking ? (
+                  <div className="py-6 flex flex-col items-center justify-center gap-2 text-[#94A3B8] rounded-md border border-[#272B33] bg-[#14161A]">
+                    <RefreshCw className="w-5 h-5 text-[#38BDF8] animate-spin" />
+                    <span>正在连接 GitHub Releases 检查最新版本...</span>
+                  </div>
+                ) : updateError ? (
+                  <div className="rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 p-3 text-[#FCD34D] leading-relaxed">
+                    {updateError}
+                  </div>
+                ) : hasUpdate && updateInfo ? (
+                  <div className="space-y-3 rounded-md border border-[#38BDF8]/40 bg-[#13202D] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-[#E6EAF0] flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          发现新版本 v{updateInfo.latest_version}
+                        </div>
+                        <div className="text-[11px] text-[#8A94A6] mt-0.5 flex items-center gap-1">
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          Ed25519 签名校验 · 下载后自动安装并重启
+                        </div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-[#38BDF8]/20 text-[#38BDF8] font-mono text-[11px]">
+                        NEW
+                      </span>
+                    </div>
+
+                    {updateInfo.notes && (
+                      <pre className="text-[11px] text-[#CBD5E1] whitespace-pre-wrap font-sans leading-relaxed rounded bg-[#121418] border border-[#272B33] p-2.5 max-h-32 overflow-y-auto">
+                        {updateInfo.notes}
+                      </pre>
+                    )}
+
+                    {updateInstalling && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-[#B6C0D0] tabular-nums">
+                          <span>
+                            {updateProgress?.stage === 'installing'
+                              ? '正在验签并写入更新包...'
+                              : updateProgress?.stage === 'restarting'
+                                ? '安装完成，正在自动重启 FileX...'
+                                : `正在下载更新包${updateProgress?.total ? ` (${formatBytes(updateProgress.downloaded)} / ${formatBytes(updateProgress.total)})` : ''}`}
+                          </span>
+                          <span className="font-mono text-[#38BDF8]">{updatePct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[#242830] overflow-hidden">
+                          <div
+                            className="h-full bg-[#38BDF8] transition-all duration-150"
+                            style={{ width: `${Math.max(4, updatePct)}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="py-5 rounded-md border border-[#272B33] bg-[#14161A] flex flex-col items-center justify-center gap-1.5 text-center">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                    <div className="text-xs font-medium text-[#E6EAF0]">当前已是最新版本</div>
+                    <p className="text-[11px] text-[#7A8599]">
+                      启动后会自动静默检查新版本，有更新时会弹出提醒
+                    </p>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2">
+                  {!updateInstalling && (
+                    <button
+                      type="button"
+                      disabled={updateChecking}
+                      onClick={() => void onCheckUpdate()}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs text-[#B6C0D0] bg-[#1B1E24] border border-[#272B33] hover:text-[#E6EAF0] disabled:opacity-40 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${updateChecking ? 'animate-spin' : ''}`} />
+                      检查更新
+                    </button>
+                  )}
+                  {hasUpdate && (
+                    <button
+                      type="button"
+                      disabled={updateInstalling || updateChecking}
+                      onClick={() => void onInstallUpdate()}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded text-xs font-medium bg-[#38BDF8] text-[#0E1319] hover:bg-[#56C8FA] disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {updateInstalling ? '正在更新...' : '一键更新并重启'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

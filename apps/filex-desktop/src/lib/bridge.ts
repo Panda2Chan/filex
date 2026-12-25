@@ -9,6 +9,7 @@ import type {
   RuntimeStatus,
   SearchQuery,
   SearchResponse,
+  ShortcutUpdateResult,
   SpaceKillersReport,
   StorageOverview,
   SuggestedRoot,
@@ -142,6 +143,9 @@ export const filexApi = {
         },
         pinned: false,
         auto_hide_on_blur: true,
+        index_all_volumes: false,
+        background_deep_index: true,
+        config_dir: 'C:\\Users\\Dev\\AppData\\Roaming\\FileX',
         active_shortcut: 'Option+Space',
         active_shortcut_preset: 'alt+space',
         indexing_initial: false,
@@ -152,9 +156,37 @@ export const filexApi = {
     return invoke<RuntimeStatus>('get_runtime_status');
   },
 
-  async setGlobalShortcut(preset: string): Promise<string> {
-    if (!isTauriRuntime()) return preset;
-    return invoke<string>('set_global_shortcut', { preset });
+  async setGlobalShortcut(preset: string): Promise<ShortcutUpdateResult> {
+    if (!isTauriRuntime()) return { preset, label: preset };
+    return invoke<ShortcutUpdateResult>('set_global_shortcut', { preset });
+  },
+
+  async setAutoHideOnBlur(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return enabled;
+    return invoke<boolean>('set_auto_hide_on_blur', { enabled });
+  },
+
+  async setIndexPreferences(
+    indexAllVolumes: boolean,
+    backgroundDeepIndex: boolean,
+  ): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) {
+      const base = await this.getRuntimeStatus();
+      return {
+        ...base,
+        index_all_volumes: indexAllVolumes,
+        background_deep_index: backgroundDeepIndex,
+      };
+    }
+    return invoke<RuntimeStatus>('set_index_preferences', {
+      indexAllVolumes,
+      backgroundDeepIndex,
+    });
+  },
+
+  async openConfigDir(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('open_config_dir');
   },
 
   async onWindowShown(handler: () => void): Promise<() => void> {

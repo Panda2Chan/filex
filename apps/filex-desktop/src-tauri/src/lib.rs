@@ -27,7 +27,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
 
-/// 前端状态栏展示的运行模式与悬浮窗行为状态
+/// 前端状态栏与设置面板展示的运行模式、偏好与悬浮窗行为状态
 #[derive(Debug, Clone, Serialize)]
 struct RuntimeStatus {
     /// `service-ipc` 表示正在直连后台 `filex-service`；`embedded` 表示使用内置索引
@@ -37,9 +37,15 @@ struct RuntimeStatus {
     watcher: WatcherStatus,
     pinned: bool,
     auto_hide_on_blur: bool,
+    /// 启动时自动静默索引全部本地磁盘
+    index_all_volumes: bool,
+    /// 是否在第一阶段快速检索后继续后台静默深度补全目录体积
+    background_deep_index: bool,
+    /// 本地用户配置目录路径（用于设置页快捷打开）
+    config_dir: Option<String>,
     /// 当前实际注册生效的全局唤起热键展示文本（若全部冲突则为 None）
     active_shortcut: Option<String>,
-    /// 当前实际注册生效的全局唤起热键预设键（如 `alt+space`）
+    /// 当前实际注册生效的全局唤起热键规范键（如 `alt+space`、`ctrl+alt+f`）
     active_shortcut_preset: Option<String>,
     /// 是否正在执行启动后的首轮索引扫描
     indexing_initial: bool,
@@ -47,6 +53,13 @@ struct RuntimeStatus {
     indexing_deep: bool,
     /// 当前运行中的应用版本号
     app_version: String,
+}
+
+/// 切换全局快捷键后的返回结果（包含规范键与展示标签）
+#[derive(Debug, Clone, Serialize)]
+struct ShortcutUpdateResult {
+    preset: String,
+    label: String,
 }
 
 /// 应用内置发现更新返回结果
@@ -74,6 +87,8 @@ struct AppState {
     service_connected: AtomicBool,
     pinned: AtomicBool,
     auto_hide_on_blur: AtomicBool,
+    index_all_volumes: AtomicBool,
+    background_deep_index: AtomicBool,
     /// 记录最近一次弹出窗口的时间戳（毫秒），用于防抖避免刚唤起瞬间误触发失焦隐藏
     last_shown_ms: AtomicU64,
     /// 递增索引代数，防止旧一轮后台深扫覆盖用户刚刚切换的新索引范围
@@ -95,12 +110,15 @@ impl AppState {
         let frecency = FrecencyStore::default_storage_path()
             .map(|p| FrecencyStore::load_from_file(&p))
             .unwrap_or_default();
-        let initial_roots = default_initial_roots();
+        let settings = load_user_settings();
+        let initial_roots = resolve_initial_roots(&settings);
         Self {
             ipc_client: IpcClient::default_endpoint(),
             service_connected: AtomicBool::new(false),
-            pinned: AtomicBool::new(false),
-            auto_hide_on_blur: AtomicBool::new(true),
+            pinned: AtomicBool::new(settings.pinned),
+            auto_hide_on_blur: AtomicBool::new(settings.auto_hide_on_blur),
+            index_all_volumes: AtomicBool::new(settings.index_all_volumes),
+            background_deep_index: AtomicBool::new(settings.background_deep_index),
             last_shown_ms: AtomicU64::new(now_ms()),
             index_generation: AtomicU64::new(0),
             indexing_initial: AtomicBool::new(true),
@@ -179,6 +197,9 @@ async fn get_runtime_status(
         watcher,
         pinned: state.pinned.load(Ordering::Relaxed),
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
+        index_all_volumes: state.index_all_volumes.load(Ordering::Relaxed),
+        background_deep_index: state.background_deep_index.load(Ordering::Relaxed),
+        config_dir: config_dir_path().map(|p| p.to_string_lossy().into_owned()),
         active_shortcut,
         active_shortcut_preset,
         indexing_initial: state.indexing_initial.load(Ordering::Relaxed),
@@ -306,9 +327,9 @@ fn set_global_shortcut(
     preset: String,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<String, String> {
-    let (shortcut, label) = parse_shortcut_preset(&preset)
-        .ok_or_else(|| format!("不支持的快捷键预设: {preset}"))?;
+) -> Result<ShortcutUpdateResult, String> {
+    let (shortcut, label, canonical_preset) = parse_shortcut_spec(&preset)
+        .ok_or_else(|| format!("不支持或无效的快捷键组合: {preset}（请包含修饰键或使用 F1-F12）"))?;
 
     let prev_preset = state
         .active_shortcut_preset
@@ -316,33 +337,45 @@ fn set_global_shortcut(
         .ok()
         .and_then(|g| g.clone());
 
+    // 若目标组合键就是当前已生效热键，直接确保落盘并返回
+    if prev_preset.as_deref() == Some(canonical_preset.as_str()) {
+        save_shortcut_preset(&canonical_preset);
+        return Ok(ShortcutUpdateResult {
+            preset: canonical_preset,
+            label,
+        });
+    }
+
     let _ = app.global_shortcut().unregister_all();
     if let Err(e) = app.global_shortcut().register(shortcut) {
-        // 注册失败时尽量恢复原先有效的热键，避免用户陷入无热键可用状态
+        // 注册失败时立即恢复原先有效的热键，避免用户陷入无热键可用状态
         if let Some(ref prev) = prev_preset {
-            if let Some((prev_sc, _)) = parse_shortcut_preset(prev) {
+            if let Some((prev_sc, _, _)) = parse_shortcut_spec(prev) {
                 let _ = app.global_shortcut().register(prev_sc);
             }
         }
         return Err(format!(
-            "快捷键 {label} 注册失败（可能已被系统或其他应用占用）: {e}"
+            "快捷键 {label} 已被系统或其他应用占用，请更换其他组合键（{e}）"
         ));
     }
 
     if let Ok(mut guard) = state.active_shortcut.write() {
-        *guard = Some(label.to_string());
+        *guard = Some(label.clone());
     }
     if let Ok(mut guard) = state.active_shortcut_preset.write() {
-        *guard = Some(preset.clone());
+        *guard = Some(canonical_preset.clone());
     }
     if let Ok(guard) = state.tray_toggle_item.read() {
         if let Some(item) = guard.as_ref() {
             let _ = item.set_text(format!("显示 / 隐藏 FileX ({label})"));
         }
     }
-    save_shortcut_preset(&preset);
-    info!("已切换并持久化全局唤起快捷键: {label} ({preset})");
-    Ok(label.to_string())
+    save_shortcut_preset(&canonical_preset);
+    info!("已切换并持久化全局唤起快捷键: {label} ({canonical_preset})");
+    Ok(ShortcutUpdateResult {
+        preset: canonical_preset,
+        label,
+    })
 }
 
 #[tauri::command]
@@ -366,7 +399,60 @@ fn set_window_pin(
             .set_always_on_top(pinned)
             .map_err(|e| e.to_string())?;
     }
+    let mut settings = load_user_settings();
+    settings.pinned = pinned;
+    save_user_settings(&settings);
     Ok(pinned)
+}
+
+#[tauri::command]
+fn set_auto_hide_on_blur(enabled: bool, state: State<'_, AppState>) -> Result<bool, String> {
+    state.auto_hide_on_blur.store(enabled, Ordering::Relaxed);
+    let mut settings = load_user_settings();
+    settings.auto_hide_on_blur = enabled;
+    save_user_settings(&settings);
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn set_index_preferences(
+    index_all_volumes: bool,
+    background_deep_index: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatus, String> {
+    let prev_all = state
+        .index_all_volumes
+        .swap(index_all_volumes, Ordering::Relaxed);
+    state
+        .background_deep_index
+        .store(background_deep_index, Ordering::Relaxed);
+
+    let mut settings = load_user_settings();
+    settings.index_all_volumes = index_all_volumes;
+    settings.background_deep_index = background_deep_index;
+    save_user_settings(&settings);
+
+    // 若刚开启“启动时自动静默索引全部本地磁盘”，立即在后台静默建索全部本地盘符
+    if index_all_volumes && !prev_all {
+        let all_roots = discover_all_local_volume_roots();
+        if !all_roots.is_empty() {
+            if let Ok(mut guard) = state.configured_roots.write() {
+                *guard = all_roots.clone();
+            }
+            save_indexed_roots(&all_roots);
+            spawn_background_full_reindex(app.clone(), all_roots);
+        }
+    }
+
+    get_runtime_status(app, state).await
+}
+
+#[tauri::command]
+fn open_config_dir() -> Result<(), String> {
+    let dir = config_dir_path().ok_or_else(|| "无法定位用户配置目录".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    open_path(dir.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -531,13 +617,38 @@ async fn get_storage_overview(
     Ok(inspect_storage(&guard, path.as_deref(), resolved_limit))
 }
 
-/// 持久化在用户配置目录的索引范围与快捷键设置
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+/// 持久化在用户配置目录的索引范围、快捷键与行为偏好设置
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserSettings {
     #[serde(default)]
     indexed_roots: Vec<String>,
     #[serde(default)]
     shortcut_preset: Option<String>,
+    #[serde(default = "default_true")]
+    auto_hide_on_blur: bool,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    index_all_volumes: bool,
+    #[serde(default = "default_true")]
+    background_deep_index: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            indexed_roots: Vec::new(),
+            shortcut_preset: None,
+            auto_hide_on_blur: true,
+            pinned: false,
+            index_all_volumes: false,
+            background_deep_index: true,
+        }
+    }
 }
 
 /// 推荐的一键勾选索引目录
@@ -547,22 +658,23 @@ struct SuggestedRoot {
     path: String,
 }
 
-fn settings_file_path() -> Option<PathBuf> {
+fn config_dir_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var("APPDATA")
             .ok()
-            .map(|base| PathBuf::from(base).join("FileX").join("settings.json"))
+            .map(|base| PathBuf::from(base).join("FileX"))
     }
     #[cfg(not(windows))]
     {
-        std::env::var("HOME").ok().map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("filex")
-                .join("settings.json")
-        })
+        std::env::var("HOME")
+            .ok()
+            .map(|home| PathBuf::from(home).join(".config").join("filex"))
     }
+}
+
+fn settings_file_path() -> Option<PathBuf> {
+    config_dir_path().map(|dir| dir.join("settings.json"))
 }
 
 fn load_user_settings() -> UserSettings {
@@ -657,13 +769,37 @@ fn load_saved_shortcut_preset() -> Option<String> {
     let settings = load_user_settings();
     settings
         .shortcut_preset
-        .filter(|p| parse_shortcut_preset(p).is_some())
+        .and_then(|p| parse_shortcut_spec(&p).map(|(_, _, canonical)| canonical))
 }
 
 fn save_shortcut_preset(preset: &str) {
     let mut settings = load_user_settings();
     settings.shortcut_preset = Some(preset.to_string());
     save_user_settings(&settings);
+}
+
+fn discover_all_local_volume_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let roots: Vec<PathBuf> = filex_core_index::list_disk_volumes()
+            .into_iter()
+            .map(|d| PathBuf::from(d.mount_point))
+            .filter(|p| p.exists())
+            .collect();
+        clean_and_dedup_roots(roots)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut roots = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            roots.extend(discover_unix_home_roots(Path::new(&home)));
+        }
+        let apps = PathBuf::from("/Applications");
+        if apps.exists() {
+            roots.push(apps);
+        }
+        clean_and_dedup_roots(roots)
+    }
 }
 
 #[tauri::command]
@@ -790,8 +926,10 @@ async fn reindex_paths(
     state.indexing_initial.store(false, Ordering::Relaxed);
     let _ = app.emit("filex://index-ready", &stats);
 
-    // 若本次首扫走的是快速剪枝模式，后台异步补全 node_modules/target 等目录的精确体积
-    if stats.scanner_backend == "parallel-walk-fast" {
+    // 若本次首扫走的是快速剪枝模式且用户开启了后台静默深度补全，异步补全重型目录的精确体积
+    if stats.scanner_backend == "parallel-walk-fast"
+        && state.background_deep_index.load(Ordering::Relaxed)
+    {
         spawn_deep_index_refresh(app.clone(), target_roots, generation);
     } else {
         state.indexing_deep.store(false, Ordering::Relaxed);
@@ -1176,44 +1314,175 @@ fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-fn parse_shortcut_preset(preset: &str) -> Option<(Shortcut, &'static str)> {
-    match preset {
-        "alt+space" => Some((
-            Shortcut::new(Some(Modifiers::ALT), Code::Space),
-            if cfg!(target_os = "macos") {
-                "Option+Space"
-            } else {
-                "Alt+Space"
-            },
-        )),
-        "super+shift+space" => Some((
-            Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Space),
-            if cfg!(target_os = "macos") {
-                "Cmd+Shift+Space"
-            } else {
-                "Win+Shift+Space"
-            },
-        )),
-        "ctrl+shift+space" => Some((
-            Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space),
-            "Ctrl+Shift+Space",
-        )),
-        "alt+shift+space" => Some((
-            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space),
-            if cfg!(target_os = "macos") {
-                "Option+Shift+Space"
-            } else {
-                "Alt+Shift+Space"
-            },
-        )),
-        "alt+f" => Some((
-            Shortcut::new(Some(Modifiers::ALT), Code::KeyF),
-            if cfg!(target_os = "macos") {
-                "Option+F"
-            } else {
-                "Alt+F"
-            },
-        )),
+/// 解析任意全局快捷键表达式（支持预设与自定义录制，如 `alt+space`、`ctrl+alt+f`、`f9`）
+///
+/// 返回 `(Shortcut, 平台展示文案, 规范化小写键)`。
+/// 为避免全局劫持普通输入键，除 `F1`–`F12` 功能键外必须至少包含一个修饰键。
+fn parse_shortcut_spec(raw: &str) -> Option<(Shortcut, String, String)> {
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    let mut key_code: Option<(Code, &'static str, &'static str)> = None;
+
+    for part in raw.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let token = part.to_ascii_lowercase();
+        match token.as_str() {
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" | "opt" => has_alt = true,
+            "shift" => has_shift = true,
+            "super" | "meta" | "cmd" | "command" | "win" => has_super = true,
+            "cmdorctrl" | "commandorcontrol" => {
+                if cfg!(target_os = "macos") {
+                    has_super = true;
+                } else {
+                    has_ctrl = true;
+                }
+            }
+            _ => {
+                if key_code.is_some() {
+                    return None;
+                }
+                key_code = parse_key_code(&token);
+                key_code?;
+            }
+        }
+    }
+
+    let (code, canonical_key, display_key) = key_code?;
+    let is_fn_key = matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+    );
+    let any_mod = has_ctrl || has_alt || has_shift || has_super;
+    if !any_mod && !is_fn_key {
+        return None;
+    }
+
+    let mut mods: Option<Modifiers> = None;
+    let mut add_mod = |m: Modifiers| {
+        mods = Some(match mods {
+            Some(existing) => existing | m,
+            None => m,
+        });
+    };
+
+    let mut canonical_parts: Vec<&'static str> = Vec::with_capacity(5);
+    let mut display_parts: Vec<&'static str> = Vec::with_capacity(5);
+
+    if has_ctrl {
+        add_mod(Modifiers::CONTROL);
+        canonical_parts.push("ctrl");
+        display_parts.push("Ctrl");
+    }
+    if has_alt {
+        add_mod(Modifiers::ALT);
+        canonical_parts.push("alt");
+        display_parts.push(if cfg!(target_os = "macos") {
+            "Option"
+        } else {
+            "Alt"
+        });
+    }
+    if has_shift {
+        add_mod(Modifiers::SHIFT);
+        canonical_parts.push("shift");
+        display_parts.push("Shift");
+    }
+    if has_super {
+        add_mod(Modifiers::SUPER);
+        canonical_parts.push("super");
+        display_parts.push(if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Win"
+        });
+    }
+
+    canonical_parts.push(canonical_key);
+    display_parts.push(display_key);
+
+    Some((
+        Shortcut::new(mods, code),
+        display_parts.join("+"),
+        canonical_parts.join("+"),
+    ))
+}
+
+fn parse_key_code(token: &str) -> Option<(Code, &'static str, &'static str)> {
+    match token {
+        "space" => Some((Code::Space, "space", "Space")),
+        "tab" => Some((Code::Tab, "tab", "Tab")),
+        "backquote" | "`" => Some((Code::Backquote, "backquote", "`")),
+        "minus" | "-" => Some((Code::Minus, "minus", "-")),
+        "equal" | "=" => Some((Code::Equal, "equal", "=")),
+        "bracketleft" | "[" => Some((Code::BracketLeft, "bracketleft", "[")),
+        "bracketright" | "]" => Some((Code::BracketRight, "bracketright", "]")),
+        "backslash" | "\\" => Some((Code::Backslash, "backslash", "\\")),
+        "semicolon" | ";" => Some((Code::Semicolon, "semicolon", ";")),
+        "quote" | "'" => Some((Code::Quote, "quote", "'")),
+        "comma" | "," => Some((Code::Comma, "comma", ",")),
+        "period" | "." => Some((Code::Period, "period", ".")),
+        "slash" | "/" => Some((Code::Slash, "slash", "/")),
+        "a" | "keya" => Some((Code::KeyA, "a", "A")),
+        "b" | "keyb" => Some((Code::KeyB, "b", "B")),
+        "c" | "keyc" => Some((Code::KeyC, "c", "C")),
+        "d" | "keyd" => Some((Code::KeyD, "d", "D")),
+        "e" | "keye" => Some((Code::KeyE, "e", "E")),
+        "f" | "keyf" => Some((Code::KeyF, "f", "F")),
+        "g" | "keyg" => Some((Code::KeyG, "g", "G")),
+        "h" | "keyh" => Some((Code::KeyH, "h", "H")),
+        "i" | "keyi" => Some((Code::KeyI, "i", "I")),
+        "j" | "keyj" => Some((Code::KeyJ, "j", "J")),
+        "k" | "keyk" => Some((Code::KeyK, "k", "K")),
+        "l" | "keyl" => Some((Code::KeyL, "l", "L")),
+        "m" | "keym" => Some((Code::KeyM, "m", "M")),
+        "n" | "keyn" => Some((Code::KeyN, "n", "N")),
+        "o" | "keyo" => Some((Code::KeyO, "o", "O")),
+        "p" | "keyp" => Some((Code::KeyP, "p", "P")),
+        "q" | "keyq" => Some((Code::KeyQ, "q", "Q")),
+        "r" | "keyr" => Some((Code::KeyR, "r", "R")),
+        "s" | "keys" => Some((Code::KeyS, "s", "S")),
+        "t" | "keyt" => Some((Code::KeyT, "t", "T")),
+        "u" | "keyu" => Some((Code::KeyU, "u", "U")),
+        "v" | "keyv" => Some((Code::KeyV, "v", "V")),
+        "w" | "keyw" => Some((Code::KeyW, "w", "W")),
+        "x" | "keyx" => Some((Code::KeyX, "x", "X")),
+        "y" | "keyy" => Some((Code::KeyY, "y", "Y")),
+        "z" | "keyz" => Some((Code::KeyZ, "z", "Z")),
+        "0" | "digit0" => Some((Code::Digit0, "0", "0")),
+        "1" | "digit1" => Some((Code::Digit1, "1", "1")),
+        "2" | "digit2" => Some((Code::Digit2, "2", "2")),
+        "3" | "digit3" => Some((Code::Digit3, "3", "3")),
+        "4" | "digit4" => Some((Code::Digit4, "4", "4")),
+        "5" | "digit5" => Some((Code::Digit5, "5", "5")),
+        "6" | "digit6" => Some((Code::Digit6, "6", "6")),
+        "7" | "digit7" => Some((Code::Digit7, "7", "7")),
+        "8" | "digit8" => Some((Code::Digit8, "8", "8")),
+        "9" | "digit9" => Some((Code::Digit9, "9", "9")),
+        "f1" => Some((Code::F1, "f1", "F1")),
+        "f2" => Some((Code::F2, "f2", "F2")),
+        "f3" => Some((Code::F3, "f3", "F3")),
+        "f4" => Some((Code::F4, "f4", "F4")),
+        "f5" => Some((Code::F5, "f5", "F5")),
+        "f6" => Some((Code::F6, "f6", "F6")),
+        "f7" => Some((Code::F7, "f7", "F7")),
+        "f8" => Some((Code::F8, "f8", "F8")),
+        "f9" => Some((Code::F9, "f9", "F9")),
+        "f10" => Some((Code::F10, "f10", "F10")),
+        "f11" => Some((Code::F11, "f11", "F11")),
+        "f12" => Some((Code::F12, "f12", "F12")),
         _ => None,
     }
 }
@@ -1223,18 +1492,20 @@ fn register_default_shortcut(app: &AppHandle) -> Option<(String, String)> {
     let default_candidates: &[&str] = if cfg!(target_os = "macos") {
         &[
             "alt+space",
-            "super+shift+space",
             "alt+shift+space",
             "ctrl+shift+space",
+            "super+shift+space",
             "alt+f",
+            "alt+q",
         ]
     } else {
         &[
             "alt+space",
-            "ctrl+shift+space",
             "alt+shift+space",
+            "ctrl+shift+space",
+            "ctrl+alt+space",
             "alt+f",
-            "super+shift+space",
+            "alt+q",
         ]
     };
 
@@ -1249,11 +1520,11 @@ fn register_default_shortcut(app: &AppHandle) -> Option<(String, String)> {
     }
 
     for preset in candidates {
-        if let Some((shortcut, label)) = parse_shortcut_preset(&preset) {
+        if let Some((shortcut, label, canonical)) = parse_shortcut_spec(&preset) {
             match app.global_shortcut().register(shortcut) {
                 Ok(()) => {
-                    info!("已注册全局唤起快捷键: {label} ({preset})");
-                    return Some((preset, label.to_string()));
+                    info!("已注册全局唤起快捷键: {label} ({canonical})");
+                    return Some((canonical, label));
                 }
                 Err(err) => {
                     warn!("尝试注册快捷键 {label} 失败（可能被其他程序占用）: {err}");
@@ -1459,6 +1730,72 @@ fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64
     });
 }
 
+/// 后台静默执行一次两阶段索引（用于开启“自动静默索引全部磁盘”时无阻塞刷新）
+fn spawn_background_full_reindex(app: AppHandle, roots: Vec<PathBuf>) {
+    let generation = {
+        let state = app.state::<AppState>();
+        state.indexing_initial.store(true, Ordering::Relaxed);
+        state.index_generation.fetch_add(1, Ordering::Relaxed) + 1
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let fast_roots = roots.clone();
+        let scan_res = tauri::async_runtime::spawn_blocking(move || {
+            SmartScanner.scan_roots_fast(&fast_roots)
+        })
+        .await;
+
+        let state = app.state::<AppState>();
+        if state.index_generation.load(Ordering::Relaxed) != generation {
+            state.indexing_initial.store(false, Ordering::Relaxed);
+            return;
+        }
+
+        let mut need_deep_pass = false;
+        match scan_res {
+            Ok(Ok(index)) => {
+                let stats = index.stats();
+                need_deep_pass = stats.scanner_backend == "parallel-walk-fast"
+                    && state.background_deep_index.load(Ordering::Relaxed);
+                if let Ok(mut guard) = state.index.write() {
+                    *guard = index;
+                };
+                if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                    (state.index.read(), state.apps.write())
+                {
+                    enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                        idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                    });
+                }
+                state.indexing_initial.store(false, Ordering::Relaxed);
+                let _ = app.emit("filex://index-ready", &stats);
+            }
+            Ok(Err(err)) => {
+                warn!("后台静默全盘建索失败: {err}");
+                state.indexing_initial.store(false, Ordering::Relaxed);
+            }
+            Err(err) => {
+                warn!("后台静默全盘建索任务异常: {err}");
+                state.indexing_initial.store(false, Ordering::Relaxed);
+            }
+        }
+
+        if need_deep_pass {
+            spawn_deep_index_refresh(app.clone(), roots, generation);
+        }
+    });
+}
+
+fn resolve_initial_roots(settings: &UserSettings) -> Vec<PathBuf> {
+    if settings.index_all_volumes {
+        let all = discover_all_local_volume_roots();
+        if !all.is_empty() {
+            return all;
+        }
+    }
+    default_initial_roots()
+}
+
 fn default_initial_roots() -> Vec<PathBuf> {
     if let Some(saved) = load_saved_roots() {
         return saved;
@@ -1566,6 +1903,10 @@ pub fn run() {
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_visible_on_all_workspaces(true);
+                let state = app.state::<AppState>();
+                if state.pinned.load(Ordering::Relaxed) {
+                    let _ = window.set_always_on_top(true);
+                }
             }
 
             let active_shortcut = register_default_shortcut(app.handle());
@@ -1653,7 +1994,8 @@ pub fn run() {
                 match scan_res {
                     Ok(Ok(index)) => {
                         let stats = index.stats();
-                        need_deep_pass = stats.scanner_backend == "parallel-walk-fast";
+                        need_deep_pass = stats.scanner_backend == "parallel-walk-fast"
+                            && state.background_deep_index.load(Ordering::Relaxed);
                         if let Ok(mut guard) = state.index.write() {
                             *guard = index;
                         };
@@ -1721,6 +2063,9 @@ pub fn run() {
             download_and_install_update,
             reconnect_service,
             set_window_pin,
+            set_auto_hide_on_blur,
+            set_index_preferences,
+            open_config_dir,
             set_global_shortcut,
             get_index_stats,
             search_entries,
