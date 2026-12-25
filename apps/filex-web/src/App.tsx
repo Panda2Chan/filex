@@ -28,7 +28,7 @@ const METRICS = [
   { value: '4.54 MB', label: 'Windows 安装器（含内置后台服务）' },
   { value: '156 µs', label: '万级内存索引实测检索耗时' },
   { value: '4.93 MB', label: 'macOS Apple Silicon DMG' },
-  { value: '31 / 31', label: '跨平台 Rust 核心单元测试' },
+  { value: '32 / 32', label: '跨平台 Rust 核心单元测试' },
 ];
 
 const SYNTAX_EXAMPLES = [

@@ -161,35 +161,98 @@ where
 
     #[cfg(windows)]
     {
-        let mut server = create_local_pipe_server(endpoint, true)?;
-        tracing::info!("FileX IPC (Named Pipe) 正在监听: {}", endpoint);
+        // 预建 4 个并发监听管道实例，彻底消除前端 Promise.all 并发请求命中单实例窗口期的 ERROR_PIPE_BUSY 抖动
+        const ACCEPTOR_POOL_SIZE: usize = 4;
 
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                connect_res = server.connect() => {
-                    match connect_res {
-                        Ok(()) => {
-                            let connected = server;
-                            // 立即创建下一根管道实例，保证高并发请求不丢连接
-                            server = create_local_pipe_server(endpoint, false)?;
-                            let h = Arc::clone(&handler);
-                            tokio::spawn(async move {
-                                handle_connection(connected, h).await;
-                            });
-                        }
-                        Err(err) => {
-                            tracing::warn!("接受 Named Pipe 连接失败: {err}");
-                        }
-                    }
+        let first_server = create_local_pipe_server(endpoint, true)?;
+        let mut servers = Vec::with_capacity(ACCEPTOR_POOL_SIZE);
+        servers.push(first_server);
+        for _ in 1..ACCEPTOR_POOL_SIZE {
+            match create_local_pipe_server(endpoint, false) {
+                Ok(srv) => servers.push(srv),
+                Err(err) => {
+                    tracing::warn!("预建额外 Named Pipe 监听实例失败（将以降级实例数运行）: {err}");
+                    break;
                 }
             }
         }
+        tracing::info!(
+            "FileX IPC (Named Pipe) 正在监听: {}（并发监听池 {} 实例）",
+            endpoint,
+            servers.len()
+        );
 
+        let mut join_handles = Vec::with_capacity(servers.len());
+        for mut server in servers {
+            let ep = endpoint.to_string();
+            let h = Arc::clone(&handler);
+            let mut rx = shutdown_rx.clone();
+            join_handles.push(tokio::spawn(async move {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
+                                break;
+                            }
+                        }
+                        connect_res = server.connect() => {
+                            match connect_res {
+                                Ok(()) => {
+                                    let connected = server;
+                                    let conn_handler = Arc::clone(&h);
+                                    tokio::spawn(async move {
+                                        handle_connection(connected, conn_handler).await;
+                                    });
+                                    // 立即补充新监听实例；若短暂创建失败则退避重试，绝不让监听协程退出
+                                    loop {
+                                        if *rx.borrow() {
+                                            return;
+                                        }
+                                        match create_local_pipe_server(&ep, false) {
+                                            Ok(next) => {
+                                                server = next;
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!("重建 Named Pipe 监听实例失败，50ms 后重试: {err}");
+                                                tokio::select! {
+                                                    changed = rx.changed() => {
+                                                        if changed.is_err() || *rx.borrow() {
+                                                            return;
+                                                        }
+                                                    }
+                                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!("接受 Named Pipe 连接失败: {err}");
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // 等待退出信号，再结束全部监听协程
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        for jh in join_handles {
+            let _ = jh.await;
+        }
         Ok(())
     }
 }
@@ -261,7 +324,7 @@ impl IpcClient {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            io_timeout: Duration::from_secs(6),
+            io_timeout: Duration::from_secs(10),
         }
     }
 
@@ -274,9 +337,24 @@ impl IpcClient {
     }
 
     pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
-        tokio::time::timeout(self.io_timeout, self.request_inner(req))
+        let timeout = match req {
+            IpcRequest::Reindex { .. } => Duration::from_secs(90),
+            _ => self.io_timeout,
+        };
+        tokio::time::timeout(timeout, self.request_with_retry(req))
             .await
             .map_err(|_| IpcError::Timeout)?
+    }
+
+    async fn request_with_retry(&self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
+        match self.request_inner(req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) if is_transient_ipc_error(&err) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.request_inner(req).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn request_inner(&self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
@@ -297,14 +375,46 @@ impl IpcClient {
         {
             use tokio::net::windows::named_pipe::ClientOptions;
 
-            let mut client = ClientOptions::new()
-                .open(&self.endpoint)
-                .map_err(|e| IpcError::Unavailable(e.to_string()))?;
+            // Windows Named Pipe 在高并发打开时可能短暂返回 ERROR_PIPE_BUSY (231)，
+            // 按官方最佳实践短退避重试；若服务未启动 (ERROR_FILE_NOT_FOUND = 2) 则立即失败不等待。
+            const ERROR_PIPE_BUSY: i32 = 231;
+            let mut backoff_ms = 5u64;
+            let mut attempts = 0u32;
+
+            let mut client = loop {
+                match ClientOptions::new().open(&self.endpoint) {
+                    Ok(c) => break c,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 45 => {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms + 5).min(40);
+                    }
+                    Err(e) => return Err(IpcError::Unavailable(e.to_string())),
+                }
+            };
+
             write_frame(&mut client, req).await?;
             read_frame::<_, IpcResponse>(&mut client)
                 .await?
                 .ok_or_else(|| IpcError::Unavailable("服务端提前关闭连接".into()))
         }
+    }
+}
+
+fn is_transient_ipc_error(err: &IpcError) -> bool {
+    match err {
+        IpcError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+        ),
+        IpcError::Unavailable(msg) => {
+            msg.contains("提前关闭") || msg.contains("231") || msg.to_ascii_lowercase().contains("busy")
+        }
+        _ => false,
     }
 }
 
@@ -413,6 +523,83 @@ mod tests {
                 // 受限沙盒禁止本地 socket bind/connect 时跳过传输层绑定测试
             }
             Err(err) => panic!("unexpected ipc error: {err:?}"),
+        }
+
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn handles_concurrent_burst_requests_without_disconnect() {
+        #[cfg(unix)]
+        let endpoint = format!(
+            "/tmp/filex-ipc-burst-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\filex-ipc-burst-{}", std::process::id());
+
+        let (tx, rx) = watch::channel(false);
+        let ep_srv = endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            let handler = Arc::new(|req: IpcRequest| async move {
+                match req {
+                    IpcRequest::Ping => IpcResponse::Pong {
+                        version: "0.1.5-burst".into(),
+                    },
+                    IpcRequest::GetWatcherStatus => {
+                        IpcResponse::WatcherStatus(filex_protocol::WatcherStatus {
+                            active: true,
+                            backend: "usn-journal".into(),
+                            watched_roots: vec![r"C:\".into()],
+                            events_applied: 42,
+                            last_event_unix_ms: None,
+                        })
+                    }
+                    _ => IpcResponse::Error {
+                        message: "unsupported".into(),
+                    },
+                }
+            });
+            serve_ipc(&ep_srv, handler, rx).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = IpcClient::new(&endpoint);
+        if let Err(IpcError::Unavailable(msg)) = client.request(&IpcRequest::Ping).await {
+            if msg.contains("Operation not permitted") {
+                let _ = tx.send(true);
+                let _ = server_task.await;
+                return;
+            }
+            panic!("initial probe failed: {msg}");
+        }
+
+        // 并发模拟设置页 + 搜索框同时发出 16 个 IPC 请求，验证 Named Pipe 零 ERROR_PIPE_BUSY 断开
+        let mut tasks = Vec::new();
+        for idx in 0..16 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move {
+                let req = if idx % 2 == 0 {
+                    IpcRequest::Ping
+                } else {
+                    IpcRequest::GetWatcherStatus
+                };
+                c.request(&req).await
+            }));
+        }
+
+        for task in tasks {
+            let resp = task.await.unwrap().expect("concurrent IPC request failed");
+            assert!(matches!(
+                resp,
+                IpcResponse::Pong { .. } | IpcResponse::WatcherStatus(_)
+            ));
         }
 
         let _ = tx.send(true);

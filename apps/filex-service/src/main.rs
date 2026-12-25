@@ -65,30 +65,45 @@ enum Commands {
 
 pub struct ServiceEngine {
     index: RwLock<FileIndex>,
-    watcher: Mutex<IncrementalWatcher>,
+    watcher: Arc<Mutex<IncrementalWatcher>>,
+    /// 缓存最新监听状态快照，让 `GetWatcherStatus` 零锁竞争微秒级返回，不被后台 USN 轮询阻塞
+    watcher_status_cache: std::sync::RwLock<WatcherStatus>,
 }
 
 impl ServiceEngine {
     pub fn new(index: FileIndex, watcher: IncrementalWatcher) -> Self {
+        let initial_status = watcher.status();
         Self {
             index: RwLock::new(index),
-            watcher: Mutex::new(watcher),
+            watcher: Arc::new(Mutex::new(watcher)),
+            watcher_status_cache: std::sync::RwLock::new(initial_status),
         }
     }
 
     pub fn watcher_status(&self) -> WatcherStatus {
-        self.watcher
-            .lock()
-            .map(|w| w.status())
+        self.watcher_status_cache
+            .read()
+            .map(|g| g.clone())
             .unwrap_or_default()
     }
 
-    /// 轮询一次底层监听器并将增量事件批量应用到内存索引树
+    /// 在阻塞线程池中拉取一次底层监听器（不卡住 Tokio IPC 异步线程），再批量应用到内存索引树
     pub async fn sync_incremental_changes(&self) -> usize {
-        let events = match self.watcher.lock() {
-            Ok(mut w) => w.poll_changes(),
-            Err(_) => return 0,
+        let watcher_arc = Arc::clone(&self.watcher);
+        let poll_res = tokio::task::spawn_blocking(move || {
+            let mut guard = watcher_arc.lock().ok()?;
+            let events = guard.poll_changes();
+            let status = guard.status();
+            Some((events, status))
+        })
+        .await;
+
+        let Some((events, latest_status)) = poll_res.ok().flatten() else {
+            return 0;
         };
+        if let Ok(mut cache) = self.watcher_status_cache.write() {
+            *cache = latest_status;
+        }
         if events.is_empty() {
             return 0;
         }
@@ -135,9 +150,13 @@ impl ServiceEngine {
                 {
                     Ok(Ok((new_index, new_watcher))) => {
                         let stats = new_index.stats();
+                        let new_status = new_watcher.status();
                         *self.index.write().await = new_index;
                         if let Ok(mut w) = self.watcher.lock() {
                             *w = new_watcher;
+                        }
+                        if let Ok(mut cache) = self.watcher_status_cache.write() {
+                            *cache = new_status;
                         }
                         IpcResponse::Stats(stats)
                     }

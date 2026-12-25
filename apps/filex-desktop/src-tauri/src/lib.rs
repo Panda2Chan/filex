@@ -153,7 +153,30 @@ impl AppState {
                 self.service_connected.store(true, Ordering::Relaxed);
                 Some(resp)
             }
-            Err(_) => {
+            Err(err) => {
+                let was_connected = self.service_connected.load(Ordering::Relaxed);
+                if was_connected {
+                    warn!("FileX IPC 请求短暂失败（准备自动重试验证）: {err}");
+                    // 已连接状态下遇偶发忙/抖动时先自动重试一次，避免打开设置页等并发操作误判为断开
+                    if !matches!(req, IpcRequest::Reindex { .. }) {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        if let Ok(resp) = self.ipc_client.request(&req).await {
+                            self.service_connected.store(true, Ordering::Relaxed);
+                            return Some(resp);
+                        }
+                    }
+                    // 若仍失败且原请求不是 Ping，用轻量 Ping 确认服务是否真的已退出
+                    if !matches!(req, IpcRequest::Ping)
+                        && matches!(
+                            self.ipc_client.request(&IpcRequest::Ping).await,
+                            Ok(IpcResponse::Pong { .. })
+                        )
+                    {
+                        self.service_connected.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    warn!("FileX 后台 IPC 服务已失联，降级回内置引擎: {err}");
+                }
                 self.service_connected.store(false, Ordering::Relaxed);
                 None
             }
@@ -205,7 +228,9 @@ async fn get_runtime_status(
         .ok()
         .and_then(|g| g.clone());
     let service_bundled = find_bundled_service_exe(&app).is_some();
-    let service_installed = is_windows_service_installed();
+    let service_installed = tauri::async_runtime::spawn_blocking(is_windows_service_installed)
+        .await
+        .unwrap_or(false);
     Ok(RuntimeStatus {
         mode: if connected {
             "service-ipc".into()

@@ -1225,7 +1225,7 @@ export function App() {
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'
             }`}
           >
-            v{runtime?.app_version ?? '0.1.4'}
+            v{runtime?.app_version ?? '0.1.5'}
             {updateInfo?.available ? ' · 有更新' : ''}
           </button>
         </div>
