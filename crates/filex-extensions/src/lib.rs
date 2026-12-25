@@ -5,8 +5,6 @@
 
 pub mod calculator;
 
-use std::path::Path;
-
 use filex_protocol::{format_bytes, ActionKind, AppKeyFileRole, CommandItem, InstalledApp};
 
 /// 传递给各个 Provider 的只读查询上下文
@@ -255,10 +253,14 @@ impl CommandProvider for AppQuickMatchProvider {
 }
 
 fn is_uninstaller_or_system_exe(path: &str) -> bool {
-    let p = Path::new(path.trim().trim_matches('"'));
-    let Some(file_name) = p.file_name().and_then(|s| s.to_str()) else {
+    let trimmed = path.trim().trim_matches('"');
+    let file_name = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed);
+    if file_name.is_empty() {
         return false;
-    };
+    }
     let lower = file_name.to_lowercase();
     if matches!(
         lower.as_str(),
@@ -272,11 +274,10 @@ fn is_uninstaller_or_system_exe(path: &str) -> bool {
     ) {
         return true;
     }
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&lower)
-        .to_lowercase();
+    let stem = lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&lower);
     stem.contains("unins")
         || stem.contains("卸载")
         || stem == "remove"

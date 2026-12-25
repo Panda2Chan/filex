@@ -1278,7 +1278,7 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: Option<&str>) {
         let state = app.state::<AppState>();
         if let Ok(mut guard) = state.tray_toggle_item.write() {
             *guard = Some(toggle_item.clone());
-        }
+        };
     }
     let Ok(update_item) = MenuItemBuilder::with_id("check_update", "检查更新...").build(app) else {
         return;
