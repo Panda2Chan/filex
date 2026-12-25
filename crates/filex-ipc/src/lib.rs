@@ -161,11 +161,7 @@ where
 
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
-
-        let mut server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(endpoint)?;
+        let mut server = create_local_pipe_server(endpoint, true)?;
         tracing::info!("FileX IPC (Named Pipe) 正在监听: {}", endpoint);
 
         loop {
@@ -180,7 +176,7 @@ where
                         Ok(()) => {
                             let connected = server;
                             // 立即创建下一根管道实例，保证高并发请求不丢连接
-                            server = ServerOptions::new().create(endpoint)?;
+                            server = create_local_pipe_server(endpoint, false)?;
                             let h = Arc::clone(&handler);
                             tokio::spawn(async move {
                                 handle_connection(connected, h).await;
@@ -196,6 +192,62 @@ where
 
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn create_local_pipe_server(
+    endpoint: &str,
+    first_instance: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, BOOL, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance)
+        .reject_remote_clients(true);
+
+    // 授予 LocalSystem (SY)、Administrators (BA) 完全控制，并允许本机已认证普通用户 (AU) 读写管道，
+    // 防止 LocalSystem 权限后台服务创建的 Named Pipe 拒绝普通权限桌面端连接 (Access Denied)。
+    let sddl: Vec<u16> = OsStr::new("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    };
+
+    if converted.is_ok() && !sd.0.is_null() {
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: BOOL(0),
+        };
+        let pipe_res = unsafe {
+            opts.create_with_security_attributes_raw(
+                endpoint,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+        };
+        unsafe {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+        return pipe_res;
+    }
+
+    opts.create(endpoint)
 }
 
 /// 轻量跨进程 IPC 客户端（面向 Desktop UI 与 CLI）

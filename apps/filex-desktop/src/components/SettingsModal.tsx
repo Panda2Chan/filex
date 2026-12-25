@@ -15,7 +15,9 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { filexApi } from '../lib/bridge';
 import { formatBytes } from '../lib/format';
@@ -37,6 +39,8 @@ interface SettingsModalProps {
   stats: IndexStats | null;
   indexing: boolean;
   deepIndexing: boolean;
+  bgScanStatus: string | null;
+  serviceBusy: boolean;
   updateInfo: UpdateInfo | null;
   updateChecking: boolean;
   updateInstalling: boolean;
@@ -49,6 +53,8 @@ interface SettingsModalProps {
   onToggleAutoHide: (enabled: boolean) => Promise<void>;
   onTogglePin: (pinned: boolean) => Promise<void>;
   onReconnectService: () => Promise<void>;
+  onInstallService: () => Promise<void>;
+  onUninstallService: () => Promise<void>;
   onOpenConfigDir: () => Promise<void>;
   onCheckUpdate: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
@@ -168,6 +174,8 @@ export function SettingsModal({
   stats,
   indexing,
   deepIndexing,
+  bgScanStatus,
+  serviceBusy,
   updateInfo,
   updateChecking,
   updateInstalling,
@@ -180,6 +188,8 @@ export function SettingsModal({
   onToggleAutoHide,
   onTogglePin,
   onReconnectService,
+  onInstallService,
+  onUninstallService,
   onOpenConfigDir,
   onCheckUpdate,
   onInstallUpdate,
@@ -584,20 +594,113 @@ export function SettingsModal({
                   <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#1E232B] text-[#8A94A6]">
                     {runtime?.indexing_initial
                       ? '后台首扫中...'
-                      : deepIndexing
-                        ? '后台深度补全中...'
-                        : stats?.scanner_backend ?? 'embedded'}
+                      : bgScanStatus
+                        ? '逐盘静默扩盘中...'
+                        : deepIndexing
+                          ? '后台深度补全中...'
+                          : stats?.scanner_backend ?? 'embedded'}
                   </span>
                 </div>
+
+                {bgScanStatus && (
+                  <div className="rounded-md border border-[#38BDF8]/35 bg-[#13202D] px-3 py-2 flex items-center gap-2 text-[11px] text-[#7DD3FC]">
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin text-[#38BDF8]" />
+                    <span className="truncate">{bgScanStatus}（不影响当前搜索，每扫完一盘自动热更新）</span>
+                  </div>
+                )}
+
+                {/* Windows 内置极速全盘后台服务一键启用/卸载 */}
+                {!isMac && (
+                  <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Zap
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            runtime?.service_connected ? 'text-emerald-400' : 'text-[#38BDF8]'
+                          }`}
+                        />
+                        <div className="text-xs font-medium text-[#E6EAF0] truncate">
+                          Windows 极速全盘后台服务（filex-service）
+                        </div>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                            runtime?.service_connected
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                              : runtime?.service_installed
+                                ? 'bg-[#F59E0B]/15 text-[#FCD34D] border border-[#F59E0B]/35'
+                                : 'bg-[#21252D] text-[#8A94A6] border border-[#2D333E]'
+                          }`}
+                        >
+                          {runtime?.service_connected
+                            ? '已运行并直连'
+                            : runtime?.service_installed
+                              ? '已安装未连接'
+                              : '未启用'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {runtime?.service_installed ? (
+                          <>
+                            {!runtime.service_connected && (
+                              <button
+                                type="button"
+                                disabled={serviceBusy}
+                                onClick={() => void onInstallService()}
+                                className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8] text-[#0E1319] hover:bg-[#56C8FA] disabled:opacity-45 cursor-pointer"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${serviceBusy ? 'animate-spin' : ''}`} />
+                                {serviceBusy ? '处理中...' : '启动 / 修复服务'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={serviceBusy}
+                              onClick={() => void onUninstallService()}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] bg-[#21252D] text-[#FCD34D] border border-[#F59E0B]/40 hover:bg-[#F59E0B]/15 disabled:opacity-45 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              {serviceBusy ? '卸载中...' : '停止并彻底卸载'}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={serviceBusy || !runtime?.service_bundled}
+                            onClick={() => void onInstallService()}
+                            title={
+                              runtime?.service_bundled
+                                ? '弹窗授权一次即可注册开机后台服务，免 UAC 直读 NTFS $MFT 秒扫全盘'
+                                : '当前运行目录未找到内置 filex-service.exe，请通过 Windows 安装包安装后一键启用'
+                            }
+                            className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium bg-[#38BDF8] text-[#0E1319] hover:bg-[#56C8FA] disabled:opacity-40 cursor-pointer"
+                          >
+                            <Zap className="w-3 h-3" />
+                            {serviceBusy
+                              ? '正在授权启动...'
+                              : runtime?.service_bundled
+                                ? '一键启用极速服务 (1次 UAC)'
+                                : '仅安装包可用'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-[#7A8599] leading-relaxed">
+                      启用后仅需授权一次 UAC，即可以 SYSTEM 权限常驻后台免弹窗直读全部磁盘 NTFS
+                      <code className="text-[#CBD5E1] mx-1">$MFT</code>（秒级全盘建索）并开启 USN
+                      日志实时增量同步；纯内存运行不写任何磁盘索引库，卸载 FileX 时自动停止并彻底清除服务。
+                    </p>
+                  </div>
+                )}
 
                 {/* 后台静默建索策略开关 */}
                 <div className="space-y-2">
                   <ToggleRow
-                    title="启动时自动静默索引全部本地磁盘"
+                    title="启动时自动后台静默索引全部本地磁盘"
                     description={
                       isMac
-                        ? '开启后每次启动自动扫描主目录常用文件夹与应用程序，无需手动维护目录列表。'
-                        : '开启后每次启动自动在后台静默扫描所有本地盘符（如 C:\\、D:\\、E:\\）；开启瞬间也会立即触发后台建索，不阻塞界面使用。'
+                        ? '默认开启。启动瞬间先扫描用户常用文件夹立即可搜，随后后台自动补齐其余目录与应用程序。'
+                        : '默认开启。首次打开 <1 秒先扫常用目录立即可搜，随后后台按「数据盘优先、C 盘殿后」逐盘静默扩展至全部本地磁盘，完全不阻塞使用。'
                     }
                     checked={Boolean(runtime?.index_all_volumes)}
                     disabled={prefsBusy}
@@ -793,21 +896,23 @@ export function SettingsModal({
                       </div>
                     )}
                     <p className="leading-relaxed">
-                      提示：内置引擎重启后会在后台自动静默重扫；如需免 UAC 弹窗直读 NTFS $MFT 秒扫全盘与 USN
-                      实时增量监听，可部署配套的 <code className="text-[#CBD5E1]">filex-service</code>。
+                      提示：内置引擎默认 1 秒先扫常用目录，随后后台静默逐盘扩展全部磁盘；如需免 UAC
+                      直读 NTFS $MFT 秒扫全盘与 USN 实时增量监听，可在「索引与后台」页一键启用内置的{' '}
+                      <code className="text-[#CBD5E1]">filex-service</code>。
                     </p>
                   </div>
                 </div>
 
-                {/* 配置目录与数据说明 */}
+                {/* 配置目录与零残留承诺 */}
                 <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 flex items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-[#E6EAF0]">本地配置目录</div>
+                    <div className="text-xs font-medium text-[#E6EAF0]">本地配置目录（零残留卸载承诺）</div>
                     <p className="text-[10.5px] font-mono text-[#7A8599] truncate mt-0.5">
                       {runtime?.config_dir || '%APPDATA%\\FileX'}
                     </p>
                     <p className="text-[11px] text-[#687385] mt-1">
-                      仅保存 settings.json 与 frecency.json（索引常驻内存不落盘），NSIS 卸载勾选清除数据时会自动删干净。
+                      仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。卸载 FileX
+                      时会自动停止并删除后台服务，并彻底清理全部配置与缓存，不留系统痕迹。
                     </p>
                   </div>
                   <button

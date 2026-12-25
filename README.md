@@ -93,11 +93,12 @@ filex/
 
 ### Windows 启用免 UAC 全盘 `$MFT` 秒扫服务（推荐）
 
-以管理员身份打开终端执行一次注册，之后普通权限启动 `FileX` 即可零 UAC 弹窗直连常驻服务：
+Windows 桌面安装包已内置 `filex-service.exe`，打开 **FileX 设置 → 索引与后台** 点击 **「一键启用 Windows 极速全盘服务」**（仅需确认一次 UAC）即可注册并启动 `FileXIndexService`；卸载 FileX 时安装器会自动停止并删除该服务，不留任何系统痕迹。
+
+如需命令行手动管理，也可以管理员身份执行：
 
 ```powershell
-filex-service.exe install --root C:\
-sc start FileXIndexService
+filex-service.exe install
 ```
 
 ### macOS 开源未公证版本首次打开指引
@@ -144,6 +145,14 @@ pnpm tauri dev
 | `⌘ / Ctrl + Shift + C` | 复制当前选中项完整路径或计算结果 |
 | `Backspace` | 在磁盘空间分析视图返回上一级目录 |
 | `Esc` | 清空搜索词，再次按下隐藏悬浮窗 |
+
+---
+
+## 工程规范与零残留承诺
+
+FileX 严格遵循 [工程规范与零残留标准](./docs/ENGINEERING_STANDARDS.md)：
+- **纯内存索引**：不在磁盘生成大型索引数据库，关闭进程即释放内存。
+- **彻底无痕卸载**：Windows NSIS 卸载时会自动停止并移除已启用的 `FileXIndexService` 服务，并默认彻底清理 `%APPDATA%\FileX`、`%LOCALAPPDATA%\com.filex.desktop`（WebView2 缓存）及临时文件，避免给用户造成磁盘负担（自动更新覆盖升级时保留用户配置）。
 
 ---
 

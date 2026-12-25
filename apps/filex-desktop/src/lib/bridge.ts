@@ -143,8 +143,11 @@ export const filexApi = {
         },
         pinned: false,
         auto_hide_on_blur: true,
-        index_all_volumes: false,
+        index_all_volumes: true,
         background_deep_index: true,
+        background_scan_status: null,
+        service_bundled: false,
+        service_installed: false,
         config_dir: 'C:\\Users\\Dev\\AppData\\Roaming\\FileX',
         active_shortcut: 'Option+Space',
         active_shortcut_preset: 'alt+space',
@@ -202,6 +205,23 @@ export const filexApi = {
   async onIndexProgress(handler: (deepIndexing: boolean) => void): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
     return listen<boolean>('filex://index-progress', (ev) => handler(Boolean(ev.payload)));
+  },
+
+  async onBgScanStatus(handler: (status: string | null) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string | null>('filex://bg-scan-status', (ev) =>
+      handler(typeof ev.payload === 'string' && ev.payload ? ev.payload : null),
+    );
+  },
+
+  async installBackgroundService(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) return this.getRuntimeStatus();
+    return invoke<RuntimeStatus>('install_background_service');
+  },
+
+  async uninstallBackgroundService(): Promise<RuntimeStatus> {
+    if (!isTauriRuntime()) return this.getRuntimeStatus();
+    return invoke<RuntimeStatus>('uninstall_background_service');
   },
 
   async checkForUpdate(): Promise<UpdateInfo> {

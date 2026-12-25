@@ -92,6 +92,111 @@ impl ParallelWalkScanner {
             fast_mode: true,
         }
     }
+    /// 扫描单个根目录并返回原始条目，便于桌面端逐盘后台静默扫描与增量合并
+    pub fn scan_single_root_entries(
+        &self,
+        root: &Path,
+    ) -> Result<(PathBuf, Vec<RawEntry>), IndexError> {
+        if !root.exists() {
+            return Err(IndexError::PathNotFound(root.to_path_buf()));
+        }
+        let normalized = normalize_root(root);
+        let mut entries = Vec::with_capacity(8_192);
+        let prune_set: Arc<HashSet<String>> = Arc::new(
+            self.prune_dir_names
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+        );
+        self.collect_root_entries(&normalized, &prune_set, &mut entries);
+        Ok((normalized, entries))
+    }
+
+    fn collect_root_entries(
+        &self,
+        normalized: &Path,
+        prune_set: &Arc<HashSet<String>>,
+        entries: &mut Vec<RawEntry>,
+    ) {
+        let prune_for_walk = Arc::clone(prune_set);
+        let mut walker = WalkDir::new(normalized)
+            .skip_hidden(self.skip_hidden)
+            .follow_links(false)
+            .process_read_dir(move |_depth, _path, _read_dir_state, children| {
+                if prune_for_walk.is_empty() {
+                    return;
+                }
+                for child_res in children.iter_mut() {
+                    if let Ok(child) = child_res {
+                        if child.file_type.is_dir() {
+                            if let Some(name) = child.file_name.to_str() {
+                                if prune_for_walk.contains(&name.to_ascii_lowercase()) {
+                                    // 保留目录节点本身可搜，但不深入展开内部海量依赖/哈希碎文件
+                                    child.read_children_path = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some(depth) = self.max_depth {
+            walker = walker.max_depth(depth);
+        }
+
+        for item in walker {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let path = entry.path();
+            let is_root = path == normalized;
+            let file_type = entry.file_type();
+            let kind = if file_type.is_symlink() {
+                EntryKind::Symlink
+            } else if file_type.is_dir() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+
+            let (own_size, modified_unix_ms) = match entry.metadata() {
+                Ok(meta) => {
+                    let size = if kind == EntryKind::File {
+                        meta.len()
+                    } else {
+                        0
+                    };
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64);
+                    (size, modified)
+                }
+                Err(_) => (0, None),
+            };
+
+            let name = if is_root {
+                normalized.to_string_lossy().into_owned()
+            } else {
+                entry.file_name().to_string_lossy().into_owned()
+            };
+
+            let parent_path = if is_root {
+                None
+            } else {
+                path.parent().map(Path::to_path_buf)
+            };
+
+            entries.push(RawEntry {
+                path,
+                parent_path,
+                name,
+                kind,
+                own_size,
+                modified_unix_ms,
+            });
+        }
+    }
 }
 
 impl VolumeScanner for ParallelWalkScanner {
@@ -121,85 +226,7 @@ impl VolumeScanner for ParallelWalkScanner {
             }
             let normalized = normalize_root(root);
             canonical_roots.push(normalized.clone());
-
-            let prune_for_walk = Arc::clone(&prune_set);
-            let mut walker = WalkDir::new(&normalized)
-                .skip_hidden(self.skip_hidden)
-                .follow_links(false)
-                .process_read_dir(move |_depth, _path, _read_dir_state, children| {
-                    if prune_for_walk.is_empty() {
-                        return;
-                    }
-                    for child_res in children.iter_mut() {
-                        if let Ok(child) = child_res {
-                            if child.file_type.is_dir() {
-                                if let Some(name) = child.file_name.to_str() {
-                                    if prune_for_walk.contains(&name.to_ascii_lowercase()) {
-                                        // 保留目录节点本身可搜，但不深入展开内部海量依赖/哈希碎文件
-                                        child.read_children_path = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            if let Some(depth) = self.max_depth {
-                walker = walker.max_depth(depth);
-            }
-
-            for item in walker {
-                let Ok(entry) = item else {
-                    continue;
-                };
-                let path = entry.path();
-                let is_root = path == normalized;
-                let file_type = entry.file_type();
-                let kind = if file_type.is_symlink() {
-                    EntryKind::Symlink
-                } else if file_type.is_dir() {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
-                };
-
-                let (own_size, modified_unix_ms) = match entry.metadata() {
-                    Ok(meta) => {
-                        let size = if kind == EntryKind::File {
-                            meta.len()
-                        } else {
-                            0
-                        };
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis() as i64);
-                        (size, modified)
-                    }
-                    Err(_) => (0, None),
-                };
-
-                let name = if is_root {
-                    normalized.to_string_lossy().into_owned()
-                } else {
-                    entry.file_name().to_string_lossy().into_owned()
-                };
-
-                let parent_path = if is_root {
-                    None
-                } else {
-                    path.parent().map(Path::to_path_buf)
-                };
-
-                entries.push(RawEntry {
-                    path,
-                    parent_path,
-                    name,
-                    kind,
-                    own_size,
-                    modified_unix_ms,
-                });
-            }
+            self.collect_root_entries(&normalized, &prune_set, &mut entries);
         }
 
         if canonical_roots.is_empty() {

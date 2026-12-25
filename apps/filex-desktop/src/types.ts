@@ -166,6 +166,9 @@ export interface RuntimeStatus {
   auto_hide_on_blur: boolean;
   index_all_volumes?: boolean;
   background_deep_index?: boolean;
+  background_scan_status?: string | null;
+  service_bundled?: boolean;
+  service_installed?: boolean;
   config_dir?: string | null;
   active_shortcut: string | null;
   active_shortcut_preset?: string | null;

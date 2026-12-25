@@ -1,5 +1,7 @@
 mod preview;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +13,11 @@ use filex_app_analyzer::{
 };
 use filex_core_index::{
     analyze_space_killers, inspect_storage, strip_windows_verbatim_prefix, FileIndex,
-    FrecencyStore, SmartScanner, VolumeScanner,
+    FrecencyStore, ParallelWalkScanner, RawEntry, SmartScanner, VolumeScanner,
 };
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use filex_extensions::{CommandContext, ExtensionRegistry};
 use filex_ipc::IpcClient;
 use filex_protocol::{
@@ -41,6 +46,12 @@ struct RuntimeStatus {
     index_all_volumes: bool,
     /// 是否在第一阶段快速检索后继续后台静默深度补全目录体积
     background_deep_index: bool,
+    /// 后台静默逐盘建索进度文案（如 `后台静默索引全盘 (2/3)：E:\`，空闲时为 None）
+    background_scan_status: Option<String>,
+    /// 安装包是否已内置 `filex-service.exe`（Windows 桌面端支持一键启用免 UAC 极速服务）
+    service_bundled: bool,
+    /// Windows 系统服务 `FileXIndexService` 是否已安装注册
+    service_installed: bool,
     /// 本地用户配置目录路径（用于设置页快捷打开）
     config_dir: Option<String>,
     /// 当前实际注册生效的全局唤起热键展示文本（若全部冲突则为 None）
@@ -95,6 +106,7 @@ struct AppState {
     index_generation: AtomicU64,
     indexing_initial: AtomicBool,
     indexing_deep: AtomicBool,
+    background_scan_status: RwLock<Option<String>>,
     active_shortcut: RwLock<Option<String>>,
     active_shortcut_preset: RwLock<Option<String>>,
     tray_toggle_item: RwLock<Option<MenuItem<tauri::Wry>>>,
@@ -123,6 +135,7 @@ impl AppState {
             index_generation: AtomicU64::new(0),
             indexing_initial: AtomicBool::new(true),
             indexing_deep: AtomicBool::new(false),
+            background_scan_status: RwLock::new(None),
             active_shortcut: RwLock::new(None),
             active_shortcut_preset: RwLock::new(None),
             tray_toggle_item: RwLock::new(None),
@@ -186,6 +199,13 @@ async fn get_runtime_status(
         .read()
         .ok()
         .and_then(|g| g.clone());
+    let background_scan_status = state
+        .background_scan_status
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let service_bundled = find_bundled_service_exe(&app).is_some();
+    let service_installed = is_windows_service_installed();
     Ok(RuntimeStatus {
         mode: if connected {
             "service-ipc".into()
@@ -199,6 +219,9 @@ async fn get_runtime_status(
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
         index_all_volumes: state.index_all_volumes.load(Ordering::Relaxed),
         background_deep_index: state.background_deep_index.load(Ordering::Relaxed),
+        background_scan_status,
+        service_bundled,
+        service_installed,
         config_dir: config_dir_path().map(|p| p.to_string_lossy().into_owned()),
         active_shortcut,
         active_shortcut_preset,
@@ -433,19 +456,194 @@ async fn set_index_preferences(
     settings.background_deep_index = background_deep_index;
     save_user_settings(&settings);
 
-    // 若刚开启“启动时自动静默索引全部本地磁盘”，立即在后台静默建索全部本地盘符
-    if index_all_volumes && !prev_all {
+    // 若刚开启“启动时自动静默索引全部本地磁盘”，立即在后台逐盘静默建索全部本地盘符
+    if index_all_volumes && !prev_all && !state.service_connected.load(Ordering::Relaxed) {
         let all_roots = discover_all_local_volume_roots();
         if !all_roots.is_empty() {
             if let Ok(mut guard) = state.configured_roots.write() {
                 *guard = all_roots.clone();
-            }
+            };
             save_indexed_roots(&all_roots);
-            spawn_background_full_reindex(app.clone(), all_roots);
+            spawn_progressive_silent_index(app.clone());
         }
     }
 
     get_runtime_status(app, state).await
+}
+
+#[tauri::command]
+async fn install_background_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatus, String> {
+    #[cfg(windows)]
+    {
+        let service_exe = find_bundled_service_exe(&app).ok_or_else(|| {
+            "未在安装目录找到内置的 filex-service.exe（请使用新版 Windows 安装包安装）".to_string()
+        })?;
+        let escaped = service_exe.to_string_lossy().replace('\'', "''");
+        let ps_script = format!(
+            "$p = Start-Process -FilePath '{escaped}' -ArgumentList 'install' -WindowStyle Hidden -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+        );
+
+        let status = tauri::async_runtime::spawn_blocking(move || {
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(|e| format!("拉起提权安装任务失败: {e}"))?
+        .map_err(|e| format!("启动 PowerShell 提权失败: {e}"))?;
+
+        if !status.success() {
+            return Err("服务安装未完成（可能取消了 UAC 授权或权限不足）".into());
+        }
+
+        // 等待后台服务完成初始 $MFT 扫描并开启 Named Pipe（最多轮询 8.4 秒）
+        for _ in 0..24 {
+            if matches!(
+                state.try_ipc(IpcRequest::Ping).await,
+                Some(IpcResponse::Pong { .. })
+            ) {
+                state.index_generation.fetch_add(1, Ordering::Relaxed);
+                state.indexing_initial.store(false, Ordering::Relaxed);
+                state.indexing_deep.store(false, Ordering::Relaxed);
+                set_bg_scan_status(&app, None);
+                if let Some(IpcResponse::Stats(stats)) = state.try_ipc(IpcRequest::GetStats).await {
+                    let _ = app.emit("filex://index-ready", &stats);
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        get_runtime_status(app, state).await
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("一键安装 Windows 后台服务仅在 Windows 平台可用".into())
+    }
+}
+
+#[tauri::command]
+async fn uninstall_background_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeStatus, String> {
+    #[cfg(windows)]
+    {
+        let service_exe = find_bundled_service_exe(&app);
+        let ps_script = if let Some(exe) = service_exe {
+            let escaped = exe.to_string_lossy().replace('\'', "''");
+            format!(
+                "$p = Start-Process -FilePath '{escaped}' -ArgumentList 'uninstall' -WindowStyle Hidden -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+            )
+        } else {
+            "$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/C sc.exe stop FileXIndexService & timeout /t 1 /nobreak >nul & sc.exe delete FileXIndexService' -WindowStyle Hidden -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+                .to_string()
+        };
+
+        let status = tauri::async_runtime::spawn_blocking(move || {
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(|e| format!("拉起提权卸载任务失败: {e}"))?
+        .map_err(|e| format!("启动 PowerShell 提权失败: {e}"))?;
+
+        if !status.success() {
+            return Err("服务卸载未完成（可能取消了 UAC 授权）".into());
+        }
+
+        state.service_connected.store(false, Ordering::Relaxed);
+        let embedded_empty = state
+            .index
+            .read()
+            .map(|g| g.stats().total_entries == 0)
+            .unwrap_or(true);
+        if embedded_empty {
+            if state.index_all_volumes.load(Ordering::Relaxed) {
+                spawn_progressive_silent_index(app.clone());
+            } else {
+                let roots = state
+                    .configured_roots
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| default_initial_roots());
+                spawn_background_custom_reindex(app.clone(), roots);
+            }
+        }
+
+        get_runtime_status(app, state).await
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("Windows 后台服务管理仅在 Windows 平台可用".into())
+    }
+}
+
+fn find_bundled_service_exe(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let is_real_binary = |p: &Path| {
+            p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let beside = dir.join("filex-service.exe");
+                if is_real_binary(&beside) {
+                    return Some(beside);
+                }
+            }
+        }
+        if let Ok(res) = app
+            .path()
+            .resolve("filex-service.exe", tauri::path::BaseDirectory::Resource)
+        {
+            if is_real_binary(&res) {
+                return Some(res);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+fn is_windows_service_installed() -> bool {
+    #[cfg(windows)]
+    {
+        Command::new("sc.exe")
+            .args(["query", "FileXIndexService"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn set_bg_scan_status(app: &AppHandle, status: Option<String>) {
+    {
+        let state = app.state::<AppState>();
+        if let Ok(mut guard) = state.background_scan_status.write() {
+            *guard = status.clone();
+        };
+    }
+    let _ = app.emit("filex://bg-scan-status", status);
 }
 
 #[tauri::command]
@@ -632,7 +830,7 @@ struct UserSettings {
     auto_hide_on_blur: bool,
     #[serde(default)]
     pinned: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     index_all_volumes: bool,
     #[serde(default = "default_true")]
     background_deep_index: bool,
@@ -645,7 +843,7 @@ impl Default for UserSettings {
             shortcut_preset: None,
             auto_hide_on_blur: true,
             pinned: false,
-            index_all_volumes: false,
+            index_all_volumes: true,
             background_deep_index: true,
         }
     }
@@ -888,9 +1086,22 @@ async fn reindex_paths(
     if !target_roots.is_empty() {
         if let Ok(mut guard) = state.configured_roots.write() {
             *guard = target_roots.clone();
-        }
+        };
         save_indexed_roots(&target_roots);
+        // 若用户显式限定为非全盘子目录，自动关闭“自动静默索引全部本地磁盘”以尊重用户的自定义范围
+        if !roots.is_empty() {
+            let all_vols = discover_all_local_volume_roots();
+            let covers_all = !all_vols.is_empty()
+                && all_vols.iter().all(|v| is_path_under_any(v, &target_roots));
+            if !covers_all && state.index_all_volumes.load(Ordering::Relaxed) {
+                state.index_all_volumes.store(false, Ordering::Relaxed);
+                let mut settings = load_user_settings();
+                settings.index_all_volumes = false;
+                save_user_settings(&settings);
+            }
+        }
     }
+    set_bg_scan_status(&app, None);
 
     if state.service_connected.load(Ordering::Relaxed) {
         let root_strs: Vec<String> = target_roots
@@ -1730,8 +1941,366 @@ fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64
     });
 }
 
-/// 后台静默执行一次两阶段索引（用于开启“自动静默索引全部磁盘”时无阻塞刷新）
-fn spawn_background_full_reindex(app: AppHandle, roots: Vec<PathBuf>) {
+/// 轻量首屏高频目录（不含整盘根路径，保证首次打开 0.5 秒内即可开搜）
+fn quick_home_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = PathBuf::from(&profile);
+            let dirs: Vec<PathBuf> = [
+                "Desktop",
+                "Downloads",
+                "Documents",
+                "Pictures",
+                "code",
+                "Projects",
+                "Workspace",
+            ]
+            .into_iter()
+            .map(|sub| base.join(sub))
+            .filter(|p| p.exists())
+            .collect();
+            if !dirs.is_empty() {
+                return clean_and_dedup_roots(dirs);
+            }
+            return vec![base];
+        }
+        vec![PathBuf::from(r"C:\")]
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return clean_and_dedup_roots(discover_unix_home_roots(Path::new(&home)));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            return vec![cwd];
+        }
+        vec![PathBuf::from("/")]
+    }
+}
+
+/// 将本地磁盘按“数据盘优先、系统盘（C:\）殿后”排序，让非系统盘更快出现在后台静默索引结果中
+fn ordered_local_volumes_for_bg() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut vols = discover_all_local_volume_roots();
+    #[cfg(windows)]
+    {
+        let sys_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".to_string())
+            .to_lowercase();
+        vols.sort_by_key(|p| {
+            let s = p.to_string_lossy().to_lowercase();
+            let is_sys = s.starts_with(&sys_drive);
+            (if is_sys { 1u8 } else { 0u8 }, s)
+        });
+    }
+    vols
+}
+
+fn normalize_compare_path(path: &Path) -> String {
+    let raw = strip_windows_verbatim_prefix(path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    {
+        let mut s = raw.trim().replace('/', "\\").to_lowercase();
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        if s.len() == 2 && s.ends_with(':') {
+            s.push('\\');
+        }
+        s
+    }
+    #[cfg(not(windows))]
+    {
+        let mut s = raw.trim().to_string();
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+}
+
+fn is_path_under_any(path: &Path, ancestors: &[PathBuf]) -> bool {
+    let p = normalize_compare_path(path);
+    ancestors.iter().any(|anc| {
+        let a = normalize_compare_path(anc);
+        if p == a {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if a.ends_with('\\') {
+                p.starts_with(&a)
+            } else {
+                p.starts_with(&format!("{a}\\"))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if a == "/" {
+                p.starts_with('/')
+            } else {
+                p.starts_with(&format!("{a}/"))
+            }
+        }
+    })
+}
+
+/// 三阶段无感渐进式后台静默建索：
+/// - 第 1 阶段（<1s）：先扫用户高频目录立即可搜，不阻塞打开；
+/// - 第 2 阶段（后台静默）：逐盘扫描全部本地磁盘（数据盘优先、系统盘殿后），每扫完一盘立即合并热更新；
+/// - 第 3 阶段（后台静默）：如开启深度体积补全，最后补齐重型目录精确占用。
+fn spawn_progressive_silent_index(app: AppHandle) {
+    let generation = {
+        let state = app.state::<AppState>();
+        state.indexing_initial.store(true, Ordering::Relaxed);
+        state.index_generation.fetch_add(1, Ordering::Relaxed) + 1
+    };
+
+    tauri::async_runtime::spawn(async move {
+        // 第 1 阶段：优先快扫用户高频目录，秒级可用
+        let home_roots = quick_home_roots();
+        let home_roots_for_scan = home_roots.clone();
+        let stage1_res = tauri::async_runtime::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            let scanner = ParallelWalkScanner::fast_search();
+            let mut batches: Vec<(PathBuf, Vec<RawEntry>)> = Vec::new();
+            let mut all_roots = Vec::new();
+            let mut all_entries = Vec::new();
+            for r in &home_roots_for_scan {
+                if let Ok((norm, entries)) = scanner.scan_single_root_entries(r) {
+                    all_roots.push(norm.clone());
+                    all_entries.extend(entries.iter().cloned());
+                    batches.push((norm, entries));
+                }
+            }
+            let elapsed = start.elapsed().as_millis() as u64;
+            let index = FileIndex::build_from_entries(
+                all_roots,
+                all_entries,
+                "parallel-walk-fast",
+                elapsed,
+            );
+            (index, batches)
+        })
+        .await;
+
+        let home_batches = match stage1_res {
+            Ok((stage1_index, batches)) => {
+                let state = app.state::<AppState>();
+                if state.index_generation.load(Ordering::Relaxed) != generation {
+                    state.indexing_initial.store(false, Ordering::Relaxed);
+                    set_bg_scan_status(&app, None);
+                    return;
+                }
+                let stats = stage1_index.stats();
+                if let Ok(mut guard) = state.index.write() {
+                    *guard = stage1_index;
+                };
+                if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                    (state.index.read(), state.apps.write())
+                {
+                    enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                        idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                    });
+                }
+                state.indexing_initial.store(false, Ordering::Relaxed);
+                info!(
+                    "FileX 第 1 阶段高频目录秒搜就绪: {} 项，耗时 {} ms",
+                    stats.total_entries, stats.scan_duration_ms
+                );
+                let _ = app.emit("filex://index-ready", &stats);
+                batches
+            }
+            Err(err) => {
+                warn!("FileX 第 1 阶段高频目录扫描异常: {err}");
+                let state = app.state::<AppState>();
+                state.indexing_initial.store(false, Ordering::Relaxed);
+                Vec::new()
+            }
+        };
+
+        // 第 2 阶段：后台静默逐盘扩展至全部本地磁盘（先数据盘后系统盘）
+        let ordered_vols = ordered_local_volumes_for_bg();
+        if ordered_vols.is_empty() {
+            set_bg_scan_status(&app, None);
+            return;
+        }
+
+        // 若进程本身具备管理员权限且全部是 NTFS 盘，直读 $MFT 一次性秒级全盘就绪
+        #[cfg(windows)]
+        {
+            let all_ntfs = ordered_vols
+                .iter()
+                .all(|r| filex_core_index::scanner::ntfs_win::is_ntfs_volume_root(r));
+            if all_ntfs {
+                let mft_vols = ordered_vols.clone();
+                if let Ok(Ok(mft_index)) = tauri::async_runtime::spawn_blocking(move || {
+                    filex_core_index::scanner::NtfsMftScanner::default().scan_roots(&mft_vols)
+                })
+                .await
+                {
+                    let state = app.state::<AppState>();
+                    if state.index_generation.load(Ordering::Relaxed) != generation {
+                        set_bg_scan_status(&app, None);
+                        return;
+                    }
+                    let stats = mft_index.stats();
+                    if let Ok(mut guard) = state.index.write() {
+                        *guard = mft_index;
+                    };
+                    if let Ok(mut guard) = state.configured_roots.write() {
+                        *guard = ordered_vols;
+                    };
+                    if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                        (state.index.read(), state.apps.write())
+                    {
+                        enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                            idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                        });
+                    }
+                    set_bg_scan_status(&app, None);
+                    info!(
+                        "FileX 后台 NTFS $MFT 全盘索引就绪: {} 项，耗时 {} ms",
+                        stats.total_entries, stats.scan_duration_ms
+                    );
+                    let _ = app.emit("filex://index-ready", &stats);
+                    return;
+                }
+            }
+        }
+
+        let pending_vols: Vec<PathBuf> = ordered_vols
+            .iter()
+            .filter(|vol| {
+                let vk = normalize_compare_path(vol);
+                !home_batches
+                    .iter()
+                    .any(|(hr, _)| normalize_compare_path(hr) == vk)
+            })
+            .cloned()
+            .collect();
+
+        let total_vols = pending_vols.len();
+        let mut completed_vols: Vec<(PathBuf, Vec<RawEntry>)> = Vec::with_capacity(total_vols);
+        let stage2_start = std::time::Instant::now();
+
+        for (idx, vol) in pending_vols.iter().enumerate() {
+            {
+                let state = app.state::<AppState>();
+                if state.index_generation.load(Ordering::Relaxed) != generation {
+                    set_bg_scan_status(&app, None);
+                    return;
+                }
+            }
+
+            set_bg_scan_status(
+                &app,
+                Some(format!(
+                    "后台静默索引全盘 ({}/{})：{}",
+                    idx + 1,
+                    total_vols,
+                    vol.display()
+                )),
+            );
+
+            let vol_clone = vol.clone();
+            let scan_one = tauri::async_runtime::spawn_blocking(move || {
+                ParallelWalkScanner::fast_search().scan_single_root_entries(&vol_clone)
+            })
+            .await;
+
+            {
+                let state = app.state::<AppState>();
+                if state.index_generation.load(Ordering::Relaxed) != generation {
+                    set_bg_scan_status(&app, None);
+                    return;
+                }
+            }
+
+            if let Ok(Ok((norm_root, entries))) = scan_one {
+                completed_vols.push((norm_root, entries));
+
+                // 每扫完一个盘立即合并构建新索引并无感热替换，用户无需等待全部磁盘结束
+                let completed_roots: Vec<PathBuf> =
+                    completed_vols.iter().map(|(r, _)| r.clone()).collect();
+                let mut merged_roots = completed_roots.clone();
+                let mut merged_entries: Vec<RawEntry> = Vec::with_capacity(
+                    completed_vols.iter().map(|(_, e)| e.len()).sum::<usize>() + 4096,
+                );
+                for (_, batch) in &completed_vols {
+                    merged_entries.extend(batch.iter().cloned());
+                }
+                for (h_root, h_entries) in &home_batches {
+                    if !is_path_under_any(h_root, &completed_roots) {
+                        merged_roots.push(h_root.clone());
+                        merged_entries.extend(h_entries.iter().cloned());
+                    }
+                }
+
+                let elapsed_ms = stage2_start.elapsed().as_millis() as u64;
+                let merged_index = tauri::async_runtime::spawn_blocking(move || {
+                    FileIndex::build_from_entries(
+                        merged_roots,
+                        merged_entries,
+                        "parallel-walk-fast",
+                        elapsed_ms,
+                    )
+                })
+                .await;
+
+                if let Ok(new_index) = merged_index {
+                    let state = app.state::<AppState>();
+                    if state.index_generation.load(Ordering::Relaxed) != generation {
+                        set_bg_scan_status(&app, None);
+                        return;
+                    }
+                    let stats = new_index.stats();
+                    if let Ok(mut guard) = state.index.write() {
+                        *guard = new_index;
+                    };
+                    if let Ok(mut guard) = state.configured_roots.write() {
+                        *guard = stats.roots.iter().map(PathBuf::from).collect();
+                    };
+                    if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                        (state.index.read(), state.apps.write())
+                    {
+                        enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                            idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                        });
+                    }
+                    info!(
+                        "FileX 后台静默索引进度 ({}/{}): 累计 {} 项",
+                        idx + 1,
+                        total_vols,
+                        stats.total_entries
+                    );
+                    let _ = app.emit("filex://index-ready", &stats);
+                }
+            }
+        }
+
+        // 及时释放阶段性缓存，避免占用多余内存
+        drop(home_batches);
+        drop(completed_vols);
+        set_bg_scan_status(&app, None);
+
+        // 第 3 阶段：后台静默补全重型目录精确体积
+        let should_deep = {
+            let state = app.state::<AppState>();
+            state.index_generation.load(Ordering::Relaxed) == generation
+                && state.background_deep_index.load(Ordering::Relaxed)
+        };
+        if should_deep {
+            spawn_deep_index_refresh(app.clone(), ordered_vols, generation);
+        }
+    });
+}
+
+/// 后台静默扫描用户自定义目录（当用户关闭“自动静默索引全部磁盘”时使用）
+fn spawn_background_custom_reindex(app: AppHandle, roots: Vec<PathBuf>) {
     let generation = {
         let state = app.state::<AppState>();
         state.indexing_initial.store(true, Ordering::Relaxed);
@@ -1771,11 +2340,11 @@ fn spawn_background_full_reindex(app: AppHandle, roots: Vec<PathBuf>) {
                 let _ = app.emit("filex://index-ready", &stats);
             }
             Ok(Err(err)) => {
-                warn!("后台静默全盘建索失败: {err}");
+                warn!("后台自定义目录建索失败: {err}");
                 state.indexing_initial.store(false, Ordering::Relaxed);
             }
             Err(err) => {
-                warn!("后台静默全盘建索任务异常: {err}");
+                warn!("后台自定义目录建索任务异常: {err}");
                 state.indexing_initial.store(false, Ordering::Relaxed);
             }
         }
@@ -1963,69 +2532,25 @@ pub fn run() {
                     return;
                 }
 
-                info!("未检测到运行中的 filex-service，启动内置引擎两阶段渐进建索");
-                let roots = {
+                let use_progressive_all = {
                     let state = handle.state::<AppState>();
-                    state
-                        .configured_roots
-                        .read()
-                        .map(|g| g.clone())
-                        .unwrap_or_else(|_| default_initial_roots())
+                    state.index_all_volumes.load(Ordering::Relaxed)
                 };
-                info!("FileX 内置引擎初始索引目录: {:?}", roots);
-                let generation = {
-                    let state = handle.state::<AppState>();
-                    state.index_generation.fetch_add(1, Ordering::Relaxed) + 1
-                };
-                let fast_roots = roots.clone();
-                let mut need_deep_pass = false;
-                let scan_res = tauri::async_runtime::spawn_blocking(move || {
-                    SmartScanner.scan_roots_fast(&fast_roots)
-                })
-                .await;
 
-                let state = handle.state::<AppState>();
-                // 若期间用户已通过界面主动重设索引范围，则丢弃启动首扫结果
-                if state.index_generation.load(Ordering::Relaxed) != generation {
-                    state.indexing_initial.store(false, Ordering::Relaxed);
-                    return;
-                }
-
-                match scan_res {
-                    Ok(Ok(index)) => {
-                        let stats = index.stats();
-                        need_deep_pass = stats.scanner_backend == "parallel-walk-fast"
-                            && state.background_deep_index.load(Ordering::Relaxed);
-                        if let Ok(mut guard) = state.index.write() {
-                            *guard = index;
-                        };
-                        if let (Ok(idx_guard), Ok(mut apps_guard)) =
-                            (state.index.read(), state.apps.write())
-                        {
-                            enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
-                                idx_guard.get_by_path(dir).map(|n| n.effective_size())
-                            });
-                        }
-                        state.indexing_initial.store(false, Ordering::Relaxed);
-                        info!(
-                            "FileX 第一阶段快速检索就绪: {} 项，耗时 {} ms",
-                            stats.total_entries, stats.scan_duration_ms
-                        );
-                        let _ = handle.emit("filex://index-ready", &stats);
-                    }
-                    Ok(Err(err)) => {
-                        warn!("FileX 启动首轮索引扫描失败: {err}");
-                        state.indexing_initial.store(false, Ordering::Relaxed);
-                    }
-                    Err(err) => {
-                        warn!("FileX 启动首轮索引任务异常: {err}");
-                        state.indexing_initial.store(false, Ordering::Relaxed);
-                    }
-                }
-
-                // 第二阶段后台静默补全 node_modules / target 等目录精确体积，不阻塞搜索
-                if need_deep_pass {
-                    spawn_deep_index_refresh(handle.clone(), roots, generation);
+                if use_progressive_all {
+                    info!("未检测到运行中的 filex-service，启动三阶段无感后台静默建索（高频目录秒开 -> 逐盘静默扩展全盘 -> 体积补全）");
+                    spawn_progressive_silent_index(handle.clone());
+                } else {
+                    info!("未检测到运行中的 filex-service，按自定义范围启动后台静默建索");
+                    let roots = {
+                        let state = handle.state::<AppState>();
+                        state
+                            .configured_roots
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| default_initial_roots())
+                    };
+                    spawn_background_custom_reindex(handle.clone(), roots);
                 }
             });
 
@@ -2062,6 +2587,8 @@ pub fn run() {
             check_for_update,
             download_and_install_update,
             reconnect_service,
+            install_background_service,
+            uninstall_background_service,
             set_window_pin,
             set_auto_hide_on_blur,
             set_index_preferences,

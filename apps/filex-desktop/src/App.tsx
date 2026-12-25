@@ -51,6 +51,8 @@ export function App() {
   const [storagePath, setStoragePath] = useState<string | undefined>(undefined);
   const [indexing, setIndexing] = useState(false);
   const [deepIndexing, setDeepIndexing] = useState(false);
+  const [bgScanStatus, setBgScanStatus] = useState<string | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('shortcuts');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -108,6 +110,7 @@ export function App() {
       setStats(nextStats);
       setRuntime(nextRuntime);
       setDeepIndexing(Boolean(nextRuntime.indexing_deep));
+      setBgScanStatus(nextRuntime.background_scan_status ?? null);
     } catch (err) {
       console.error(err);
     }
@@ -199,6 +202,7 @@ export function App() {
     try {
       const nextRuntime = await filexApi.reconnectService();
       setRuntime(nextRuntime);
+      setBgScanStatus(nextRuntime.background_scan_status ?? null);
       const nextStats = await filexApi.getIndexStats();
       setStats(nextStats);
       showToast(
@@ -208,6 +212,42 @@ export function App() {
       );
     } catch (err) {
       showToast(`重连检测失败: ${String(err)}`);
+    }
+  }, [showToast]);
+
+  const handleInstallService = useCallback(async () => {
+    setServiceBusy(true);
+    try {
+      const nextRuntime = await filexApi.installBackgroundService();
+      setRuntime(nextRuntime);
+      setBgScanStatus(nextRuntime.background_scan_status ?? null);
+      const nextStats = await filexApi.getIndexStats();
+      setStats(nextStats);
+      showToast(
+        nextRuntime.service_connected
+          ? '已启用并直连 Windows 极速全盘服务（$MFT + USN 实时增量）'
+          : '后台服务已注册并启动，正在后台完成全盘 $MFT 建索...',
+      );
+    } catch (err) {
+      showToast(`启用后台服务失败: ${String(err)}`);
+    } finally {
+      setServiceBusy(false);
+    }
+  }, [showToast]);
+
+  const handleUninstallService = useCallback(async () => {
+    setServiceBusy(true);
+    try {
+      const nextRuntime = await filexApi.uninstallBackgroundService();
+      setRuntime(nextRuntime);
+      setBgScanStatus(nextRuntime.background_scan_status ?? null);
+      const nextStats = await filexApi.getIndexStats();
+      setStats(nextStats);
+      showToast('已停止并彻底卸载 Windows 后台服务，已切换回内置渐进式引擎');
+    } catch (err) {
+      showToast(`卸载后台服务失败: ${String(err)}`);
+    } finally {
+      setServiceBusy(false);
     }
   }, [showToast]);
 
@@ -348,11 +388,12 @@ export function App() {
     };
   }, []);
 
-  // 监听后台索引完成与第二阶段体积补全事件（保持稳定订阅，避免输入搜索词时反复解绑漏收事件）
+  // 监听后台索引完成、逐盘静默进度与深度体积补全事件（保持稳定订阅，避免输入搜索词时反复解绑漏收事件）
   useEffect(() => {
     let disposed = false;
     let unlistenReady: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+    let unlistenBgScan: (() => void) | undefined;
     void filexApi
       .onIndexReady((readyStats) => {
         setStats(readyStats);
@@ -374,10 +415,19 @@ export function App() {
         if (disposed) fn();
         else unlistenProgress = fn;
       });
+    void filexApi
+      .onBgScanStatus((status) => {
+        setBgScanStatus(status);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenBgScan = fn;
+      });
     return () => {
       disposed = true;
       unlistenReady?.();
       unlistenProgress?.();
+      unlistenBgScan?.();
     };
   }, [runSearch]);
 
@@ -1120,12 +1170,14 @@ export function App() {
             <button
               type="button"
               onClick={handleOpenScopeModal}
-              title={`当前索引目录：\n${stats.roots.join('\n') || '（暂无）'}\n（点击管理索引范围）`}
+              title={`当前索引目录：\n${stats.roots.join('\n') || '（暂无）'}${bgScanStatus ? `\n\n${bgScanStatus}` : ''}\n（点击管理索引范围与后台服务）`}
               className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] hover:text-[#E6EAF0] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             >
               <FolderSearch
                 className={`w-3 h-3 text-[#38BDF8] shrink-0 ${
-                  runtime?.indexing_initial && stats.total_entries === 0 ? 'animate-pulse' : ''
+                  (runtime?.indexing_initial && stats.total_entries === 0) || bgScanStatus
+                    ? 'animate-pulse'
+                    : ''
                 }`}
               />
               {runtime?.indexing_initial && stats.total_entries === 0 ? (
@@ -1141,10 +1193,16 @@ export function App() {
                   </span>
                 </span>
               )}
-              {deepIndexing && (
-                <span className="hidden min-[900px]:inline text-[10px] text-[#38BDF8] animate-pulse">
-                  · 补全中
+              {bgScanStatus ? (
+                <span className="hidden min-[860px]:inline text-[10px] text-[#38BDF8] animate-pulse">
+                  · 后台扩盘中
                 </span>
+              ) : (
+                deepIndexing && (
+                  <span className="hidden min-[900px]:inline text-[10px] text-[#38BDF8] animate-pulse">
+                    · 补全中
+                  </span>
+                )
               )}
             </button>
           ) : (
@@ -1181,6 +1239,8 @@ export function App() {
           stats={stats}
           indexing={indexing}
           deepIndexing={deepIndexing}
+          bgScanStatus={bgScanStatus}
+          serviceBusy={serviceBusy}
           updateInfo={updateInfo}
           updateChecking={updateChecking}
           updateInstalling={updateInstalling}
@@ -1193,6 +1253,8 @@ export function App() {
           onToggleAutoHide={handleToggleAutoHide}
           onTogglePin={handleSetPin}
           onReconnectService={handleReconnectService}
+          onInstallService={handleInstallService}
+          onUninstallService={handleUninstallService}
           onOpenConfigDir={handleOpenConfigDir}
           onCheckUpdate={() => handleCheckUpdate(false)}
           onInstallUpdate={handleInstallUpdate}

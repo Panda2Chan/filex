@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "bundled-win/filex-service.exe": "filex-service.exe"
+    }
+  }
+}

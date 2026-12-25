@@ -10,6 +10,7 @@ dist-ssr
 
 # Tauri
 apps/filex-desktop/src-tauri/gen/schemas
+apps/filex-desktop/src-tauri/bundled-win
 
 # IDE / OS
 .DS_Store

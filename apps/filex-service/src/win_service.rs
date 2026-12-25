@@ -18,11 +18,11 @@ use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 
 pub const SERVICE_NAME: &str = "FileXIndexService";
@@ -53,6 +53,20 @@ pub fn install_windows_service(roots: &[PathBuf]) -> Result<()> {
     let display_name = to_wide_null(SERVICE_DISPLAY_NAME);
     let bin_path = to_wide_null(&cmd_line);
 
+    // 若已存在旧版注册项，先安全停止并删除再重新注册，保证重装/升级后路径最新
+    if let Ok(existing) =
+        unsafe { OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SC_MANAGER_ALL_ACCESS) }
+    {
+        let mut status = SERVICE_STATUS::default();
+        let _ = unsafe { ControlService(existing, SERVICE_CONTROL_STOP, &mut status) };
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let _ = unsafe { DeleteService(existing) };
+        unsafe {
+            let _ = CloseServiceHandle(existing);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(450));
+    }
+
     let create_res = unsafe {
         CreateServiceW(
             scm,
@@ -71,21 +85,32 @@ pub fn install_windows_service(roots: &[PathBuf]) -> Result<()> {
         )
     };
 
+    let service = match create_res {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(anyhow!("注册 FileX 服务失败: {e}"));
+        }
+    };
+
+    // 注册后立即启动服务，免去用户手动执行 sc start
+    let start_res = unsafe { StartServiceW(service, None) };
+
     unsafe {
+        let _ = CloseServiceHandle(service);
         let _ = CloseServiceHandle(scm);
     }
 
-    let service = create_res.map_err(|e| anyhow!("注册 FileX 服务失败: {e}"))?;
-    unsafe {
-        let _ = CloseServiceHandle(service);
+    if let Err(err) = start_res {
+        tracing::warn!("服务已注册但立即启动返回异常（可能已在启动中）: {err}");
     }
-
-    println!("已注册 Windows 服务: {SERVICE_NAME}");
-    println!("执行 `sc start {SERVICE_NAME}` 即可立即启动后台索引服务。");
+    println!("已注册并启动 Windows 服务: {SERVICE_NAME}");
     Ok(())
 }
 
-/// 停止并卸载 Windows Service
+/// 停止并卸载 Windows Service（若服务本来不存在则幂等返回成功）
 pub fn uninstall_windows_service() -> Result<()> {
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
         .map_err(|e| anyhow!("打开 Windows SCM 失败（请使用管理员权限运行）: {e}"))?;
@@ -95,16 +120,18 @@ pub fn uninstall_windows_service() -> Result<()> {
 
     let service = match service {
         Ok(h) => h,
-        Err(e) => {
+        Err(_) => {
             unsafe {
                 let _ = CloseServiceHandle(scm);
             }
-            return Err(anyhow!("未找到服务 {SERVICE_NAME}: {e}"));
+            println!("服务 {SERVICE_NAME} 未安装，无需卸载");
+            return Ok(());
         }
     };
 
     let mut status = SERVICE_STATUS::default();
     let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let del_res = unsafe { DeleteService(service) };
 
     unsafe {
@@ -113,7 +140,7 @@ pub fn uninstall_windows_service() -> Result<()> {
     }
 
     del_res.map_err(|e| anyhow!("删除服务失败: {e}"))?;
-    println!("已卸载 Windows 服务: {SERVICE_NAME}");
+    println!("已停止并彻底卸载 Windows 服务: {SERVICE_NAME}");
     Ok(())
 }
 

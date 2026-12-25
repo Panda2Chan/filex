@@ -241,7 +241,15 @@ pub async fn run_daemon(
 fn default_service_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        vec![PathBuf::from(r"C:\")]
+        let mut volumes: Vec<PathBuf> = filex_core_index::list_disk_volumes()
+            .into_iter()
+            .map(|d| PathBuf::from(d.mount_point))
+            .filter(|p| p.exists())
+            .collect();
+        if volumes.is_empty() {
+            volumes.push(PathBuf::from(r"C:\"));
+        }
+        volumes
     }
     #[cfg(not(windows))]
     {
@@ -289,12 +297,8 @@ async fn main() -> Result<()> {
         Commands::Install { root } => {
             #[cfg(windows)]
             {
-                let target_roots = if root.is_empty() {
-                    default_service_roots()
-                } else {
-                    root
-                };
-                win_service::install_windows_service(&target_roots)?;
+                // 未显式传 --root 时不写死静态盘符，由服务启动时动态发现全部本地磁盘
+                win_service::install_windows_service(&root)?;
             }
             #[cfg(not(windows))]
             {
