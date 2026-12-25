@@ -1,0 +1,57 @@
+mod fallback;
+#[cfg(windows)]
+pub mod ntfs_win;
+
+use std::path::PathBuf;
+
+pub use fallback::ParallelWalkScanner;
+#[cfg(windows)]
+pub use ntfs_win::NtfsMftScanner;
+
+use crate::{FileIndex, IndexError};
+
+/// 卷/目录扫描器统一抽象
+pub trait VolumeScanner: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn scan_roots(&self, roots: &[PathBuf]) -> Result<FileIndex, IndexError>;
+}
+
+/// 智能扫描路由器：
+/// - Windows NTFS 盘符优先走底层 MFT 扫描（权限不足或非 NTFS 卷自动降级为多线程目录遍历）
+/// - macOS / Linux / FAT32 / 网络共享盘直接走 `ParallelWalkScanner`
+#[derive(Debug, Default)]
+pub struct SmartScanner;
+
+impl VolumeScanner for SmartScanner {
+    fn backend_name(&self) -> &'static str {
+        #[cfg(windows)]
+        {
+            "smart-ntfs-or-walk"
+        }
+        #[cfg(not(windows))]
+        {
+            "parallel-walk"
+        }
+    }
+
+    fn scan_roots(&self, roots: &[PathBuf]) -> Result<FileIndex, IndexError> {
+        #[cfg(windows)]
+        {
+            let all_ntfs_volume_roots = !roots.is_empty()
+                && roots.iter().all(|r| ntfs_win::is_ntfs_volume_root(r));
+            if all_ntfs_volume_roots {
+                match NtfsMftScanner::default().scan_roots(roots) {
+                    Ok(index) => return Ok(index),
+                    Err(err) => {
+                        tracing::warn!(
+                            "NTFS MFT 直读不可用（{}），自动降级为多线程目录扫描",
+                            err
+                        );
+                    }
+                }
+            }
+        }
+
+        ParallelWalkScanner::default().scan_roots(roots)
+    }
+}

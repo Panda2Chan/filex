@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+:root {
+  --fx-canvas: #14161a;
+  --fx-surface: #1b1e24;
+  --fx-elevated: #21252d;
+  --fx-border: #272b33;
+  --fx-text: #e6eaf0;
+  --fx-muted: #8a94a6;
+  --fx-accent: #38bdf8;
+  --fx-warn: #f59e0b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-family: "Segoe UI Variable", "Segoe UI", "SF Pro Text", "PingFang SC", system-ui, -apple-system, sans-serif;
+  background-color: var(--fx-canvas);
+  color: var(--fx-text);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 精致的暗色滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2f3540;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #434b59;
+}

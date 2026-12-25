@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <radialGradient id="fxBg" cx="68%" cy="22%" r="85%">
+      <stop offset="0%" stop-color="#22354A" />
+      <stop offset="100%" stop-color="#11141B" />
+    </radialGradient>
+    <linearGradient id="fxRim" x1="64" y1="4" x2="64" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#89B8DF" stop-opacity="0.52" />
+      <stop offset="100%" stop-color="#2A3442" stop-opacity="0.35" />
+    </linearGradient>
+    <linearGradient id="fxSilver" x1="34" y1="34" x2="94" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1F7FF" />
+      <stop offset="100%" stop-color="#90A5C3" />
+    </linearGradient>
+    <linearGradient id="fxBeam" x1="34" y1="94" x2="94" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#199AE9" />
+      <stop offset="100%" stop-color="#9BE9FF" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#fxBg)" stroke="url(#fxRim)" stroke-width="2.5" />
+  <circle cx="64" cy="64" r="40" stroke="#38BDF8" stroke-opacity="0.16" stroke-width="2" />
+  <path d="M36 36L92 92" stroke="url(#fxSilver)" stroke-width="17" stroke-linecap="round" />
+  <path d="M36 92L92 36" stroke="#0F131A" stroke-width="23" stroke-linecap="round" stroke-opacity="0.5" />
+  <path d="M36 92L92 36" stroke="url(#fxBeam)" stroke-width="17" stroke-linecap="round" />
+  <circle cx="64" cy="64" r="5.2" fill="#F0F9FF" />
+</svg>

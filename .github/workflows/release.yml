@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/filex-desktop/pnpm-lock.yaml
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --exclude filex-desktop
+
+      - name: Build release CLI and Windows Service binaries
+        run: cargo build --release -p filex-cli -p filex-service
+
+      - name: Install frontend dependencies
+        working-directory: apps/filex-desktop
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Build Tauri 2.0 Windows installers (.msi / .exe)
+        working-directory: apps/filex-desktop
+        run: pnpm tauri build
+
+      - name: Collect Windows release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows
+          Compress-Archive -Path target/release/filex.exe, target/release/filex-service.exe, README.md, LICENSE -DestinationPath dist-windows/filex-cli-service-win64.zip -Force
+          Get-ChildItem -Path target/release/bundle -Recurse -Include *.msi,*.exe | Copy-Item -Destination dist-windows/ -Force
+          Get-ChildItem dist-windows
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: filex-windows-artifacts
+          path: dist-windows/*
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/filex-desktop/pnpm-lock.yaml
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --exclude filex-desktop
+
+      - name: Build release CLI and Service binaries
+        run: cargo build --release -p filex-cli -p filex-service
+
+      - name: Install frontend dependencies
+        working-directory: apps/filex-desktop
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Build Tauri 2.0 macOS app & DMG
+        working-directory: apps/filex-desktop
+        run: pnpm tauri build --bundles dmg,app
+
+      - name: Collect macOS release artifacts
+        run: |
+          mkdir -p dist-macos
+          tar -czf dist-macos/filex-cli-service-macos-arm64.tar.gz -C target/release filex filex-service
+          find target/release/bundle/dmg -maxdepth 2 -name "*.dmg" -exec cp {} dist-macos/ \;
+          ls -lh dist-macos
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: filex-macos-artifacts
+          path: dist-macos/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: filex-windows-artifacts
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: filex-macos-artifacts
+          path: release-assets
+
+      - name: List collected release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "FileX ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: release-assets/*

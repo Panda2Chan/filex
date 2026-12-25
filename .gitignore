@@ -1,0 +1,20 @@
+# Rust
+/target
+**/target
+
+# Frontend / Node
+node_modules
+dist
+dist-ssr
+*.local
+
+# Tauri
+apps/filex-desktop/src-tauri/gen/schemas
+
+# IDE / OS
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.log

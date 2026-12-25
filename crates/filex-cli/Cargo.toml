@@ -1,0 +1,16 @@
+[package]
+name = "filex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "filex"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+filex-protocol.workspace = true
+filex-core-index.workspace = true
+filex-app-analyzer.workspace = true

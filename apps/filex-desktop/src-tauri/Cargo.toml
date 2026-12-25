@@ -1,0 +1,28 @@
+[package]
+name = "filex-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "filex_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+filex-protocol.workspace = true
+filex-ipc.workspace = true
+filex-core-index.workspace = true
+filex-app-analyzer.workspace = true
+filex-extensions.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tauri.workspace = true
+tauri-plugin-global-shortcut.workspace = true
+tauri-plugin-opener.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
