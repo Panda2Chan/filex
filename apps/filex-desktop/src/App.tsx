@@ -1103,7 +1103,7 @@ export function App() {
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'
             }`}
           >
-            v{runtime?.app_version ?? '0.1.2'}
+            v{runtime?.app_version ?? '0.1.3'}
             {updateInfo?.available ? ' · 有更新' : ''}
           </button>
         </div>
@@ -1120,7 +1120,7 @@ export function App() {
 
       {updateModalOpen && (
         <UpdateModal
-          currentVersion={runtime?.app_version ?? '0.1.2'}
+          currentVersion={runtime?.app_version ?? '0.1.3'}
           updateInfo={updateInfo}
           checking={updateChecking}
           installing={updateInstalling}

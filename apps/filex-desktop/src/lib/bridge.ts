@@ -146,7 +146,7 @@ export const filexApi = {
         active_shortcut_preset: 'alt+space',
         indexing_initial: false,
         indexing_deep: false,
-        app_version: '0.1.2',
+        app_version: '0.1.3',
       };
     }
     return invoke<RuntimeStatus>('get_runtime_status');
@@ -175,7 +175,7 @@ export const filexApi = {
   async checkForUpdate(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        current_version: '0.1.2',
+        current_version: '0.1.3',
         available: false,
         latest_version: null,
         notes: null,
