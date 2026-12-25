@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+:root {
+  --cf-canvas: #ffffff;
+  --cf-surface: #f8f9fb;
+  --cf-ink: #101418;
+  --cf-muted: #525d6d;
+  --cf-border: #e4e7ec;
+  --cf-orange: #f6821f;
+  --cf-orange-strong: #d94e00;
+  --cf-orange-soft: #fff6ed;
+  --cf-dark: #111419;
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: "SF Pro Display", "Segoe UI Variable", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  background-color: var(--cf-canvas);
+  color: var(--cf-ink);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Cloudflare 风格精密坐标点阵背景（极克制低对比度） */
+.cf-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(16, 20, 24, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(16, 20, 24, 0.04) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.cf-dark-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

@@ -100,6 +100,16 @@ filex-service.exe install --root C:\
 sc start FileXIndexService
 ```
 
+### macOS 开源未公证版本首次打开指引
+
+由于开源构建未配备 Apple 付费开发者公证证书，通过浏览器下载并拖入 `/Applications` 后，首次打开若系统提示「无法验证开发者」或「已损坏，无法打开」，执行以下任一方式即可放行：
+
+1. 在终端移除浏览器下载隔离属性（推荐，一次生效）：
+   ```bash
+   xattr -cr /Applications/FileX.app
+   ```
+2. 或打开「系统设置 → 隐私与安全性」，在底部找到 `FileX` 并点击 **仍要打开**。
+
 ### 从源码构建与开发
 
 环境要求：Rust 1.85+、Node.js 22+、`pnpm` 10+。

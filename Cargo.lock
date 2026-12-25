@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "filex-app-analyzer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filex-protocol",
  "tracing",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "filex-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "filex-core-index"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filex-protocol",
  "jwalk",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "filex-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filex-app-analyzer",
  "filex-core-index",
@@ -1091,14 +1091,14 @@ dependencies = [
 
 [[package]]
 name = "filex-extensions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filex-protocol",
 ]
 
 [[package]]
 name = "filex-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "filex-protocol",
  "serde",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "filex-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "filex-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

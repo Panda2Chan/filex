@@ -101,6 +101,9 @@ jobs:
         working-directory: apps/filex-desktop
         run: pnpm tauri build --bundles dmg,app
 
+      - name: Verify macOS bundle code signature
+        run: codesign --verify --deep --strict --verbose=2 target/release/bundle/macos/FileX.app
+
       - name: Collect macOS release artifacts
         run: |
           mkdir -p dist-macos
