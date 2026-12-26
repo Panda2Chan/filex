@@ -2,6 +2,7 @@ pub mod frecency;
 pub mod ntfs_parser;
 pub mod scanner;
 pub mod search;
+pub mod snapshot;
 pub mod space_killers;
 pub mod storage;
 pub mod tree;
@@ -12,9 +13,11 @@ use thiserror::Error;
 
 pub use frecency::FrecencyStore;
 pub use scanner::{
-    strip_windows_verbatim_prefix, ParallelWalkScanner, SmartScanner, VolumeScanner,
+    compute_dir_summary, is_heavy_pruned_dir_name, strip_windows_verbatim_prefix,
+    summarize_heavy_dirs_parallel, ParallelWalkScanner, SmartScanner, VolumeScanner,
 };
 pub use search::{parse_query, ParsedQuery, SizeConstraint};
+pub use snapshot::{default_snapshot_path, LoadedSnapshot};
 pub use space_killers::analyze_space_killers;
 pub use storage::{inspect_storage, list_disk_volumes};
 pub use tree::{FileIndex, FileNode, FsChangeEvent, RawEntry};

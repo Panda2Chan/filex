@@ -327,7 +327,7 @@ impl FileIndex {
             kind: node.kind,
             size,
             direct_children: node.children.len() as u32,
-            descendant_count: node.descendant_files + node.descendant_dirs,
+            descendant_count: node.descendant_files as u64 + node.descendant_dirs as u64,
             modified_unix_ms: node.modified_unix_ms,
             extension: node.extension_lower.clone(),
             score,

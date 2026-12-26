@@ -166,6 +166,11 @@ export interface RuntimeStatus {
   auto_hide_on_blur: boolean;
   index_all_volumes?: boolean;
   background_deep_index?: boolean;
+  index_heavy_dirs?: boolean;
+  persist_index_snapshot?: boolean;
+  snapshot_size_bytes?: number | null;
+  snapshot_saved_unix_ms?: number | null;
+  loaded_from_snapshot?: boolean;
   background_scan_status?: string | null;
   service_bundled?: boolean;
   service_installed?: boolean;

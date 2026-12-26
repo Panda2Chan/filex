@@ -49,7 +49,12 @@ interface SettingsModalProps {
   onClose: () => void;
   onSetShortcut: (preset: string) => Promise<{ preset: string; label: string }>;
   onApplyIndexRoots: (roots: string[]) => Promise<void>;
-  onUpdateIndexPrefs: (indexAllVolumes: boolean, backgroundDeepIndex: boolean) => Promise<void>;
+  onUpdateIndexPrefs: (
+    indexAllVolumes: boolean,
+    backgroundDeepIndex: boolean,
+    indexHeavyDirs?: boolean,
+    persistIndexSnapshot?: boolean,
+  ) => Promise<void>;
   onToggleAutoHide: (enabled: boolean) => Promise<void>;
   onTogglePin: (pinned: boolean) => Promise<void>;
   onReconnectService: () => Promise<void>;
@@ -361,10 +366,15 @@ export function SettingsModal({
     setCustomPath('');
   };
 
-  const handleToggleIndexPref = async (nextAllVolumes: boolean, nextDeep: boolean) => {
+  const handleToggleIndexPref = async (
+    nextAllVolumes: boolean,
+    nextDeep: boolean,
+    nextHeavy?: boolean,
+    nextPersist?: boolean,
+  ) => {
     setPrefsBusy(true);
     try {
-      await onUpdateIndexPrefs(nextAllVolumes, nextDeep);
+      await onUpdateIndexPrefs(nextAllVolumes, nextDeep, nextHeavy, nextPersist);
       if (nextAllVolumes) {
         userEditedRootsRef.current = false;
       }
@@ -402,7 +412,7 @@ export function SettingsModal({
             <Sliders className="w-4 h-4 text-[#38BDF8]" />
             <h3 className="text-sm font-semibold text-[#E6EAF0]">FileX 设置</h3>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#21252D] text-[#8A94A6]">
-              v{runtime?.app_version ?? '0.1.6'}
+              v{runtime?.app_version ?? '0.2.0'}
             </span>
           </div>
           {!updateInstalling && (
@@ -739,20 +749,62 @@ export function SettingsModal({
                     checked={Boolean(runtime?.index_all_volumes)}
                     disabled={prefsBusy}
                     onChange={(next) =>
-                      void handleToggleIndexPref(next, runtime?.background_deep_index ?? true)
+                      void handleToggleIndexPref(
+                        next,
+                        runtime?.background_deep_index ?? true,
+                        runtime?.index_heavy_dirs ?? false,
+                        runtime?.persist_index_snapshot ?? true,
+                      )
                     }
                   />
                   <ToggleRow
-                    title="后台静默深度补全目录体积（第二阶段）"
+                    title="持久化压缩索引快照（冷启动秒开）"
+                    description={
+                      runtime?.snapshot_size_bytes
+                        ? `默认开启。将索引树以 LZ4 压缩保存在配置目录 index.bin（当前 ${formatBytes(runtime.snapshot_size_bytes)}${runtime.loaded_from_snapshot ? ' · 本次已秒载命中' : ''}），重启零等待秒搜并在后台静默校准；关闭后立即删除快照文件。`
+                        : '默认开启。将内存索引以 LZ4 压缩保存在配置目录 index.bin（通常仅几 MB），下次重启 <200ms 秒加载并后台静默校准；卸载时一并清理零残留。'
+                    }
+                    checked={runtime?.persist_index_snapshot ?? true}
+                    disabled={prefsBusy}
+                    onChange={(next) =>
+                      void handleToggleIndexPref(
+                        Boolean(runtime?.index_all_volumes),
+                        runtime?.background_deep_index ?? true,
+                        runtime?.index_heavy_dirs ?? false,
+                        next,
+                      )
+                    }
+                  />
+                  <ToggleRow
+                    title="后台静默汇总重型目录精确体积"
                     description={
                       isMac
-                        ? '第一阶段先暂缓展开 node_modules、target、Pods 等重型依赖目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。'
-                        : '第一阶段先暂缓展开 node_modules、target、WinSxS 等海量目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。'
+                        ? '默认开启。后台并行汇总 node_modules、target、Pods 等重型依赖目录的总体积挂到目录节点上，磁盘分析 100% 精准且不暴涨内存。'
+                        : '默认开启。后台并行汇总 node_modules、target、WinSxS 等重型目录的总体积挂到目录节点上，磁盘分析 100% 精准且不暴涨内存。'
                     }
                     checked={runtime?.background_deep_index ?? true}
                     disabled={prefsBusy}
                     onChange={(next) =>
-                      void handleToggleIndexPref(Boolean(runtime?.index_all_volumes), next)
+                      void handleToggleIndexPref(
+                        Boolean(runtime?.index_all_volumes),
+                        next,
+                        runtime?.index_heavy_dirs ?? false,
+                        runtime?.persist_index_snapshot ?? true,
+                      )
+                    }
+                  />
+                  <ToggleRow
+                    title="展开索引依赖目录内部碎文件（node_modules / target 等）"
+                    description="默认关闭（推荐）。关闭时仅汇总目录总大小并在空间分析点击时按需钻取，可减少 70%~90% 内存占用；仅在你需要直接全局搜索依赖包内部源码时开启。"
+                    checked={Boolean(runtime?.index_heavy_dirs)}
+                    disabled={prefsBusy}
+                    onChange={(next) =>
+                      void handleToggleIndexPref(
+                        Boolean(runtime?.index_all_volumes),
+                        runtime?.background_deep_index ?? true,
+                        next,
+                        runtime?.persist_index_snapshot ?? true,
+                      )
                     }
                   />
                 </div>
@@ -964,8 +1016,8 @@ export function SettingsModal({
                     </p>
                     <p className="text-[11px] text-[#687385] mt-1">
                       {isMac
-                        ? '仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。将 FileX.app 移入废纸篓并删除此配置目录即可彻底零残留卸载。'
-                        : '仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。卸载 FileX 时会自动停止并删除后台服务，并彻底清理全部配置与缓存，不留系统痕迹。'}
+                        ? '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。将 FileX.app 移入废纸篓并删除此配置目录即可彻底零残留卸载。'
+                        : '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。卸载 FileX 时会自动停止并删除后台服务，并彻底清理全部配置与快照，不留系统痕迹。'}
                     </p>
                   </div>
                   <button
@@ -994,7 +1046,7 @@ export function SettingsModal({
                     </div>
                   </div>
                   <span className="font-mono text-xs px-2 py-1 rounded bg-[#21252D] text-[#38BDF8] shrink-0">
-                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.6'}
+                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.2.0'}
                   </span>
                 </div>
 

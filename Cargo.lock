@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "filex-app-analyzer"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "filex-protocol",
  "tracing",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "filex-cli"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1090,10 +1090,11 @@ dependencies = [
 
 [[package]]
 name = "filex-core-index"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "filex-protocol",
  "jwalk",
+ "lz4_flex",
  "notify",
  "rayon",
  "serde",
@@ -1106,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "filex-desktop"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "filex-app-analyzer",
  "filex-core-index",
@@ -1128,14 +1129,14 @@ dependencies = [
 
 [[package]]
 name = "filex-extensions"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "filex-protocol",
 ]
 
 [[package]]
 name = "filex-ipc"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "filex-protocol",
  "serde",
@@ -1148,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "filex-protocol"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1156,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "filex-service"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2254,6 +2255,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lz4_flex"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd299669dda1653203f6964918007a601ac97198f71d3db01c6037f32f0c15db"
 
 [[package]]
 name = "markup5ever"

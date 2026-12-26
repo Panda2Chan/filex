@@ -176,19 +176,22 @@ export function App() {
   );
 
   const handleUpdateIndexPrefs = useCallback(
-    async (indexAllVolumes: boolean, backgroundDeepIndex: boolean) => {
+    async (
+      indexAllVolumes: boolean,
+      backgroundDeepIndex: boolean,
+      indexHeavyDirs?: boolean,
+      persistIndexSnapshot?: boolean,
+    ) => {
       try {
         const nextRuntime = await filexApi.setIndexPreferences(
           indexAllVolumes,
           backgroundDeepIndex,
+          indexHeavyDirs,
+          persistIndexSnapshot,
         );
         setRuntime(nextRuntime);
         void loadStats();
-        showToast(
-          indexAllVolumes
-            ? '已开启全盘自动静默索引，正在后台建立全部磁盘索引'
-            : '索引后台策略已保存',
-        );
+        showToast('索引与快照策略已保存');
       } catch (err) {
         showToast(`更新索引策略失败: ${String(err)}`);
       }
@@ -1278,7 +1281,7 @@ export function App() {
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'
             }`}
           >
-            v{runtime?.app_version ?? '0.1.6'}
+            v{runtime?.app_version ?? '0.2.0'}
             {updateInfo?.available ? ' · 有更新' : ''}
           </button>
         </div>

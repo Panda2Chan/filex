@@ -4,7 +4,10 @@ pub mod ntfs_win;
 
 use std::path::PathBuf;
 
-pub use fallback::{strip_windows_verbatim_prefix, ParallelWalkScanner};
+pub use fallback::{
+    compute_dir_summary, is_heavy_pruned_dir_name, strip_windows_verbatim_prefix,
+    summarize_heavy_dirs_parallel, ParallelWalkScanner,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use fallback::ALWAYS_PRUNE_DIR_NAMES;
 #[cfg(windows)]

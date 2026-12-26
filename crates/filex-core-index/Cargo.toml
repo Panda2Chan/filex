@@ -11,6 +11,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 jwalk.workspace = true
+lz4_flex = { version = "1.0", default-features = false, features = ["std"] }
 sysinfo.workspace = true
 tracing.workspace = true
 

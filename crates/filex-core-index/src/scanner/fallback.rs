@@ -47,6 +47,77 @@ pub const FAST_SEARCH_EXTRA_PRUNE_DIR_NAMES: &[&str] = &[
     "softwaredistribution",
 ];
 
+/// 判断小写目录名是否属于第一阶段剪枝的重型依赖/构建目录（默认仅汇总其总大小而不展开碎文件）
+#[inline]
+pub fn is_heavy_pruned_dir_name(name_lower: &str) -> bool {
+    FAST_SEARCH_EXTRA_PRUNE_DIR_NAMES.contains(&name_lower)
+}
+
+/// 极速轻量统计指定目录的总字节数、文件数与子目录数（零节点树分配，仅累加元数据）
+///
+/// 用于为 `node_modules` / `target` / `Pods` 等重型目录补齐精确总占用，
+/// 同时避免把数百万内部碎文件灌入搜索树导致内存暴涨。
+pub fn compute_dir_summary(dir: &Path) -> (u64, u32, u32) {
+    if !dir.exists() {
+        return (0, 0, 0);
+    }
+    let prune_set: Arc<HashSet<&'static str>> =
+        Arc::new(ALWAYS_PRUNE_DIR_NAMES.iter().copied().collect());
+    let prune_for_walk = Arc::clone(&prune_set);
+
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u32;
+    let mut total_dirs = 0u32;
+
+    let walker = WalkDir::new(dir)
+        .skip_hidden(false)
+        .follow_links(false)
+        .process_read_dir(move |_depth, _path, _state, children| {
+            for child_res in children.iter_mut() {
+                if let Ok(child) = child_res {
+                    if child.file_type.is_dir() {
+                        if let Some(name) = child.file_name.to_str() {
+                            if prune_for_walk.contains(name.to_ascii_lowercase().as_str()) {
+                                child.read_children_path = None;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    for item in walker {
+        let Ok(entry) = item else {
+            continue;
+        };
+        if entry.path() == dir {
+            continue;
+        }
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            total_dirs = total_dirs.saturating_add(1);
+        } else {
+            total_files = total_files.saturating_add(1);
+            if let Ok(meta) = entry.metadata() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    (total_bytes, total_files, total_dirs)
+}
+
+/// 并行计算一批重型目录的精确总大小与条目计数
+pub fn summarize_heavy_dirs_parallel(dirs: &[PathBuf]) -> Vec<(PathBuf, u64, u32, u32)> {
+    use rayon::prelude::*;
+    dirs.par_iter()
+        .map(|d| {
+            let (bytes, files, subdirs) = compute_dir_summary(d);
+            (d.clone(), bytes, files, subdirs)
+        })
+        .collect()
+}
+
 /// 通用多线程目录扫描器
 ///
 /// 适用场景：

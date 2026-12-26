@@ -97,7 +97,7 @@ pub fn analyze_space_killers(
                 path: index.resolve_path(id).to_string_lossy().into_owned(),
                 category: category.to_string(),
                 size,
-                file_count: n.descendant_files,
+                file_count: n.descendant_files as u64,
             })
         })
         .collect();

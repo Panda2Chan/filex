@@ -145,6 +145,11 @@ export const filexApi = {
         auto_hide_on_blur: true,
         index_all_volumes: true,
         background_deep_index: true,
+        index_heavy_dirs: false,
+        persist_index_snapshot: true,
+        snapshot_size_bytes: 3_600_000,
+        snapshot_saved_unix_ms: Date.now(),
+        loaded_from_snapshot: true,
         background_scan_status: null,
         service_bundled: false,
         service_installed: false,
@@ -153,7 +158,7 @@ export const filexApi = {
         active_shortcut_preset: 'alt+space',
         indexing_initial: false,
         indexing_deep: false,
-        app_version: '0.1.6',
+        app_version: '0.2.0',
       };
     }
     return invoke<RuntimeStatus>('get_runtime_status');
@@ -172,6 +177,8 @@ export const filexApi = {
   async setIndexPreferences(
     indexAllVolumes: boolean,
     backgroundDeepIndex: boolean,
+    indexHeavyDirs?: boolean,
+    persistIndexSnapshot?: boolean,
   ): Promise<RuntimeStatus> {
     if (!isTauriRuntime()) {
       const base = await this.getRuntimeStatus();
@@ -179,11 +186,15 @@ export const filexApi = {
         ...base,
         index_all_volumes: indexAllVolumes,
         background_deep_index: backgroundDeepIndex,
+        index_heavy_dirs: indexHeavyDirs ?? base.index_heavy_dirs,
+        persist_index_snapshot: persistIndexSnapshot ?? base.persist_index_snapshot,
       };
     }
     return invoke<RuntimeStatus>('set_index_preferences', {
       indexAllVolumes,
       backgroundDeepIndex,
+      indexHeavyDirs,
+      persistIndexSnapshot,
     });
   },
 
@@ -227,7 +238,7 @@ export const filexApi = {
   async checkForUpdate(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        current_version: '0.1.6',
+        current_version: '0.2.0',
         available: false,
         latest_version: null,
         notes: null,

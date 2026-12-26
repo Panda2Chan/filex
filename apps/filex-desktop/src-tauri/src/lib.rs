@@ -4,7 +4,7 @@ mod preview;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 use std::sync::RwLock;
@@ -16,8 +16,9 @@ use filex_app_analyzer::{
 #[cfg(target_os = "macos")]
 use filex_core_index::IncrementalWatcher;
 use filex_core_index::{
-    analyze_space_killers, inspect_storage, strip_windows_verbatim_prefix, FileIndex,
-    FrecencyStore, ParallelWalkScanner, RawEntry, SmartScanner, VolumeScanner,
+    analyze_space_killers, default_snapshot_path, inspect_storage, strip_windows_verbatim_prefix,
+    summarize_heavy_dirs_parallel, FileIndex, FrecencyStore, ParallelWalkScanner, RawEntry,
+    SmartScanner, VolumeScanner,
 };
 
 #[cfg(windows)]
@@ -48,8 +49,18 @@ struct RuntimeStatus {
     auto_hide_on_blur: bool,
     /// 启动时自动静默索引全部本地磁盘
     index_all_volumes: bool,
-    /// 是否在第一阶段快速检索后继续后台静默深度补全目录体积
+    /// 是否在第一阶段快速检索后继续后台静默补全重型目录精确体积
     background_deep_index: bool,
+    /// 是否将 `node_modules` / `target` / `Pods` 等重型依赖目录内部碎文件展开进搜索树（默认 false，仅汇总目录总大小）
+    index_heavy_dirs: bool,
+    /// 是否将内存索引压缩持久化到本地 `index.bin`，实现下次冷启动毫秒级恢复
+    persist_index_snapshot: bool,
+    /// 当前本地压缩快照 `index.bin` 磁盘大小（字节）
+    snapshot_size_bytes: Option<u64>,
+    /// 最近一次保存或加载快照的时间戳（毫秒）
+    snapshot_saved_unix_ms: Option<i64>,
+    /// 本次启动是否命中了本地持久化快照冷启动秒载
+    loaded_from_snapshot: bool,
     /// 后台静默逐盘建索进度文案（如 `后台静默索引全盘 (2/3)：E:\`，空闲时为 None）
     background_scan_status: Option<String>,
     /// 安装包是否已内置 `filex-service.exe`（Windows 桌面端支持一键启用免 UAC 极速服务）
@@ -104,6 +115,12 @@ struct AppState {
     auto_hide_on_blur: AtomicBool,
     index_all_volumes: AtomicBool,
     background_deep_index: AtomicBool,
+    index_heavy_dirs: AtomicBool,
+    persist_index_snapshot: AtomicBool,
+    snapshot_dirty: AtomicBool,
+    loaded_from_snapshot: AtomicBool,
+    snapshot_size_bytes: AtomicU64,
+    snapshot_saved_unix_ms: AtomicI64,
     /// 记录最近一次弹出窗口的时间戳（毫秒），用于防抖避免刚唤起瞬间误触发失焦隐藏
     last_shown_ms: AtomicU64,
     /// 递增索引代数，防止旧一轮后台深扫覆盖用户刚刚切换的新索引范围
@@ -140,6 +157,17 @@ impl AppState {
             auto_hide_on_blur: AtomicBool::new(settings.auto_hide_on_blur),
             index_all_volumes: AtomicBool::new(settings.index_all_volumes),
             background_deep_index: AtomicBool::new(settings.background_deep_index),
+            index_heavy_dirs: AtomicBool::new(settings.index_heavy_dirs),
+            persist_index_snapshot: AtomicBool::new(settings.persist_index_snapshot),
+            snapshot_dirty: AtomicBool::new(false),
+            loaded_from_snapshot: AtomicBool::new(false),
+            snapshot_size_bytes: AtomicU64::new(
+                default_snapshot_path()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+            ),
+            snapshot_saved_unix_ms: AtomicI64::new(0),
             last_shown_ms: AtomicU64::new(now_ms()),
             index_generation: AtomicU64::new(0),
             indexing_initial: AtomicBool::new(true),
@@ -275,6 +303,8 @@ async fn get_runtime_status(
     let service_installed = tauri::async_runtime::spawn_blocking(is_windows_service_installed)
         .await
         .unwrap_or(false);
+    let snap_bytes = state.snapshot_size_bytes.load(Ordering::Relaxed);
+    let snap_saved = state.snapshot_saved_unix_ms.load(Ordering::Relaxed);
     Ok(RuntimeStatus {
         mode: if connected {
             "service-ipc".into()
@@ -288,6 +318,19 @@ async fn get_runtime_status(
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
         index_all_volumes: state.index_all_volumes.load(Ordering::Relaxed),
         background_deep_index: state.background_deep_index.load(Ordering::Relaxed),
+        index_heavy_dirs: state.index_heavy_dirs.load(Ordering::Relaxed),
+        persist_index_snapshot: state.persist_index_snapshot.load(Ordering::Relaxed),
+        snapshot_size_bytes: if snap_bytes > 0 {
+            Some(snap_bytes)
+        } else {
+            None
+        },
+        snapshot_saved_unix_ms: if snap_saved > 0 {
+            Some(snap_saved)
+        } else {
+            None
+        },
+        loaded_from_snapshot: state.loaded_from_snapshot.load(Ordering::Relaxed),
         background_scan_status,
         service_bundled,
         service_installed,
@@ -510,6 +553,8 @@ fn set_auto_hide_on_blur(enabled: bool, state: State<'_, AppState>) -> Result<bo
 async fn set_index_preferences(
     index_all_volumes: bool,
     background_deep_index: bool,
+    index_heavy_dirs: Option<bool>,
+    persist_index_snapshot: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RuntimeStatus, String> {
@@ -520,20 +565,51 @@ async fn set_index_preferences(
         .background_deep_index
         .store(background_deep_index, Ordering::Relaxed);
 
+    let next_heavy = index_heavy_dirs
+        .unwrap_or_else(|| state.index_heavy_dirs.load(Ordering::Relaxed));
+    let prev_heavy = state
+        .index_heavy_dirs
+        .swap(next_heavy, Ordering::Relaxed);
+
+    let next_persist = persist_index_snapshot
+        .unwrap_or_else(|| state.persist_index_snapshot.load(Ordering::Relaxed));
+    let prev_persist = state
+        .persist_index_snapshot
+        .swap(next_persist, Ordering::Relaxed);
+
     let mut settings = load_user_settings();
     settings.index_all_volumes = index_all_volumes;
     settings.background_deep_index = background_deep_index;
+    settings.index_heavy_dirs = next_heavy;
+    settings.persist_index_snapshot = next_persist;
     save_user_settings(&settings);
 
-    // 若刚开启“启动时自动静默索引全部本地磁盘”，立即在后台逐盘静默建索全部本地盘符
-    if index_all_volumes && !prev_all && !state.service_connected.load(Ordering::Relaxed) {
-        let all_roots = discover_all_local_volume_roots();
-        if !all_roots.is_empty() {
-            if let Ok(mut guard) = state.configured_roots.write() {
-                *guard = all_roots.clone();
-            };
-            save_indexed_roots(&all_roots);
-            spawn_progressive_silent_index(app.clone());
+    if !next_persist && prev_persist {
+        remove_snapshot_file(&state);
+    } else if next_persist && !prev_persist {
+        spawn_save_snapshot(app.clone());
+    }
+
+    // 若刚开启“启动时自动静默索引全部本地磁盘”，或切换了重型依赖目录展开策略，立即后台刷新索引
+    let need_rebuild = !state.service_connected.load(Ordering::Relaxed)
+        && ((index_all_volumes && !prev_all) || (next_heavy != prev_heavy));
+    if need_rebuild {
+        if index_all_volumes {
+            let all_roots = discover_all_local_volume_roots();
+            if !all_roots.is_empty() {
+                if let Ok(mut guard) = state.configured_roots.write() {
+                    *guard = all_roots.clone();
+                };
+                save_indexed_roots(&all_roots);
+                spawn_progressive_silent_index(app.clone());
+            }
+        } else {
+            let roots = state
+                .configured_roots
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| default_initial_roots());
+            spawn_background_custom_reindex(app.clone(), roots);
         }
     }
 
@@ -835,7 +911,9 @@ async fn move_to_trash(path: String, state: State<'_, AppState>) -> Result<(), S
 
     // 从内存索引同步移除已移至回收站的节点，目录总大小即时更新
     if let Ok(mut guard) = state.index.write() {
-        guard.remove_path(&target);
+        if guard.remove_path(&target) {
+            state.snapshot_dirty.store(true, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -903,6 +981,10 @@ struct UserSettings {
     index_all_volumes: bool,
     #[serde(default = "default_true")]
     background_deep_index: bool,
+    #[serde(default)]
+    index_heavy_dirs: bool,
+    #[serde(default = "default_true")]
+    persist_index_snapshot: bool,
 }
 
 impl Default for UserSettings {
@@ -914,6 +996,8 @@ impl Default for UserSettings {
             pinned: false,
             index_all_volumes: true,
             background_deep_index: true,
+            index_heavy_dirs: false,
+            persist_index_snapshot: true,
         }
     }
 }
@@ -1208,7 +1292,7 @@ async fn reindex_paths(
     state.indexing_initial.store(false, Ordering::Relaxed);
     let _ = app.emit("filex://index-ready", &stats);
 
-    // 若本次首扫走的是快速剪枝模式且用户开启了后台静默深度补全，异步补全重型目录的精确体积
+    // 若本次首扫走的是快速剪枝模式且用户开启了后台静默体积补全，异步汇总重型目录体积
     if stats.scanner_backend == "parallel-walk-fast"
         && state.background_deep_index.load(Ordering::Relaxed)
     {
@@ -1216,6 +1300,7 @@ async fn reindex_paths(
     } else {
         state.indexing_deep.store(false, Ordering::Relaxed);
         let _ = app.emit("filex://index-progress", false);
+        spawn_save_snapshot(app.clone());
     }
     Ok(stats)
 }
@@ -1861,7 +1946,10 @@ fn setup_system_tray(app: &AppHandle, shortcut_label: Option<&str>) {
                 }
                 let _ = app.emit("filex://open-update-check", ());
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                flush_snapshot_sync(app);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1970,15 +2058,80 @@ fn friendly_unix_dir_label(name: &str) -> String {
     }
 }
 
-/// 第二阶段后台静默深扫：不阻塞搜索与界面，完成后校验代数防竞态并无感热替换精确目录体积
+/// 第二阶段后台静默体积补全：
+/// - 默认模式（`index_heavy_dirs = false`）：仅并行汇总 `node_modules` / `target` / `Pods` 等重型目录的精确总大小与计数，
+///   写回目录节点本身，不将数百万碎文件灌入搜索树，兼顾磁盘空间分析精准度与极低内存占用；
+/// - 完整展开模式（`index_heavy_dirs = true`）：按需展开重型依赖目录全部内部文件。
 fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64) {
-    {
+    let expand_heavy = {
         let state = app.state::<AppState>();
         state.indexing_deep.store(true, Ordering::Relaxed);
-    }
+        state.index_heavy_dirs.load(Ordering::Relaxed)
+    };
     let _ = app.emit("filex://index-progress", true);
 
     tauri::async_runtime::spawn(async move {
+        if !expand_heavy {
+            let heavy_dirs = {
+                let state = app.state::<AppState>();
+                state
+                    .index
+                    .read()
+                    .map(|g| g.collect_summarizable_heavy_dirs())
+                    .unwrap_or_default()
+            };
+
+            let start = std::time::Instant::now();
+            let summaries = if heavy_dirs.is_empty() {
+                Vec::new()
+            } else {
+                tauri::async_runtime::spawn_blocking(move || {
+                    summarize_heavy_dirs_parallel(&heavy_dirs)
+                })
+                .await
+                .unwrap_or_default()
+            };
+
+            let state = app.state::<AppState>();
+            if state.index_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+
+            let updated_stats = if let Ok(mut guard) = state.index.write() {
+                for (dir, bytes, files, subdirs) in &summaries {
+                    guard.update_dir_summary(dir, *bytes, *files, *subdirs);
+                }
+                guard.set_scanner_backend("parallel-walk-summary");
+                Some(guard.stats())
+            } else {
+                None
+            };
+
+            if let Some(stats) = updated_stats {
+                if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                    (state.index.read(), state.apps.write())
+                {
+                    enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                        idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                    });
+                }
+                info!(
+                    "FileX 重型目录体积汇总完成: 汇总 {} 个依赖目录（耗时 {} ms），搜索树保持 {} 项低内存占用",
+                    summaries.len(),
+                    start.elapsed().as_millis(),
+                    stats.total_entries
+                );
+                state.indexing_deep.store(false, Ordering::Relaxed);
+                let _ = app.emit("filex://index-progress", false);
+                let _ = app.emit("filex://index-ready", &stats);
+                spawn_save_snapshot(app.clone());
+            } else {
+                state.indexing_deep.store(false, Ordering::Relaxed);
+                let _ = app.emit("filex://index-progress", false);
+            }
+            return;
+        }
+
         let deep_res =
             tauri::async_runtime::spawn_blocking(move || SmartScanner.scan_roots(&roots)).await;
         let state = app.state::<AppState>();
@@ -2001,15 +2154,200 @@ fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64
                 });
             }
             info!(
-                "FileX 后台深度体积补全完成: {} 项，耗时 {} ms",
+                "FileX 后台深度全展开完成: {} 项，耗时 {} ms",
                 stats.total_entries, stats.scan_duration_ms
             );
             state.indexing_deep.store(false, Ordering::Relaxed);
             let _ = app.emit("filex://index-progress", false);
             let _ = app.emit("filex://index-ready", &stats);
+            spawn_save_snapshot(app.clone());
         } else {
             state.indexing_deep.store(false, Ordering::Relaxed);
             let _ = app.emit("filex://index-progress", false);
+        }
+    });
+}
+
+/// 持久化快照辅助：后台零克隆直接持读锁写盘，不阻塞并发搜索
+fn spawn_save_snapshot(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.persist_index_snapshot.load(Ordering::Relaxed)
+        || state.service_connected.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let Some(path) = default_snapshot_path() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let app_for_save = app.clone();
+        let save_res = tauri::async_runtime::spawn_blocking(move || {
+            let state = app_for_save.state::<AppState>();
+            let guard = state.index.read().ok()?;
+            if guard.nodes().is_empty() {
+                return None;
+            }
+            match guard.save_snapshot(&path) {
+                Ok(written) => Some((written, guard.stats().last_updated_unix_ms)),
+                Err(err) => {
+                    warn!("保存 FileX 持久化索引快照失败: {err}");
+                    None
+                }
+            }
+        })
+        .await;
+
+        if let Ok(Some((written, saved_ms))) = save_res {
+            let state = app.state::<AppState>();
+            state.snapshot_dirty.store(false, Ordering::Relaxed);
+            state
+                .snapshot_size_bytes
+                .store(written, Ordering::Relaxed);
+            state
+                .snapshot_saved_unix_ms
+                .store(saved_ms, Ordering::Relaxed);
+            info!(
+                "FileX 压缩索引快照已落盘: {:.2} MB",
+                written as f64 / (1024.0 * 1024.0)
+            );
+        }
+    });
+}
+
+/// 退出前同步刷盘（仅当启用持久化且索引发生增量变更时写入，约几十毫秒）
+fn flush_snapshot_sync(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.persist_index_snapshot.load(Ordering::Relaxed)
+        || state.service_connected.load(Ordering::Relaxed)
+        || !state.snapshot_dirty.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let Some(path) = default_snapshot_path() else {
+        return;
+    };
+    if let Ok(guard) = state.index.read() {
+        if !guard.nodes().is_empty() {
+            if let Ok(written) = guard.save_snapshot(&path) {
+                state.snapshot_dirty.store(false, Ordering::Relaxed);
+                state
+                    .snapshot_size_bytes
+                    .store(written, Ordering::Relaxed);
+                info!(
+                    "退出前已保存 FileX 索引快照: {:.2} MB",
+                    written as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+    };
+}
+
+fn remove_snapshot_file(state: &AppState) {
+    if let Some(path) = default_snapshot_path() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+    state.snapshot_dirty.store(false, Ordering::Relaxed);
+    state.snapshot_size_bytes.store(0, Ordering::Relaxed);
+    state.snapshot_saved_unix_ms.store(0, Ordering::Relaxed);
+    state.loaded_from_snapshot.store(false, Ordering::Relaxed);
+}
+
+/// 快照秒开后的后台静默一致性校准：
+/// 不清空、不缩小已秒载的完整索引，在后台完成一次静默重建与重型目录体积汇总后原子热替换并刷新快照，
+/// 兼顾“冷启动 <200ms 秒搜”与“离线变更零幽灵文件”。
+fn spawn_background_snapshot_reconcile(app: AppHandle, roots: Vec<PathBuf>) {
+    let generation = {
+        let state = app.state::<AppState>();
+        state.index_generation.fetch_add(1, Ordering::Relaxed) + 1
+    };
+
+    tauri::async_runtime::spawn(async move {
+        // 错开冷启动高峰期，确保用户刚唤起即可零抖动秒搜
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let (expand_heavy, need_summary) = {
+            let state = app.state::<AppState>();
+            if state.index_generation.load(Ordering::Relaxed) != generation
+                || state.service_connected.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            (
+                state.index_heavy_dirs.load(Ordering::Relaxed),
+                state.background_deep_index.load(Ordering::Relaxed),
+            )
+        };
+
+        let scan_roots = roots.clone();
+        let reconcile_res = tauri::async_runtime::spawn_blocking(move || {
+            let mut idx = if expand_heavy {
+                SmartScanner.scan_roots(&scan_roots)?
+            } else {
+                SmartScanner.scan_roots_fast(&scan_roots)?
+            };
+            if !expand_heavy
+                && need_summary
+                && idx.scanner_backend() == "parallel-walk-fast"
+            {
+                let heavy_dirs = idx.collect_summarizable_heavy_dirs();
+                if !heavy_dirs.is_empty() {
+                    let summaries = summarize_heavy_dirs_parallel(&heavy_dirs);
+                    for (dir, bytes, files, subdirs) in summaries {
+                        idx.update_dir_summary(&dir, bytes, files, subdirs);
+                    }
+                    idx.set_scanner_backend("parallel-walk-summary");
+                }
+            }
+            Ok::<_, filex_core_index::IndexError>(idx)
+        })
+        .await;
+
+        let state = app.state::<AppState>();
+        if state.index_generation.load(Ordering::Relaxed) != generation
+            || state.service_connected.load(Ordering::Relaxed)
+        {
+            return;
+        }
+
+        if let Ok(Ok(fresh_index)) = reconcile_res {
+            let stats = fresh_index.stats();
+            let watched_roots: Vec<PathBuf> = stats.roots.iter().map(PathBuf::from).collect();
+            if let Ok(mut guard) = state.index.write() {
+                *guard = fresh_index;
+            }
+            sync_embedded_watcher(&app, watched_roots);
+            if let (Ok(idx_guard), Ok(mut apps_guard)) = (state.index.read(), state.apps.write()) {
+                enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                    idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                });
+            }
+            info!(
+                "FileX 快照后台静默校准完成: {} 项，耗时 {} ms",
+                stats.total_entries, stats.scan_duration_ms
+            );
+            let _ = app.emit("filex://index-ready", &stats);
+            spawn_save_snapshot(app.clone());
+        }
+    });
+}
+
+/// 定期将增量脏快照异步刷盘（每 5 分钟检查一次，无变更零写盘 IO）
+fn spawn_periodic_snapshot_saver(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let should_save = {
+                let state = app.state::<AppState>();
+                state.persist_index_snapshot.load(Ordering::Relaxed)
+                    && state.snapshot_dirty.load(Ordering::Relaxed)
+                    && !state.service_connected.load(Ordering::Relaxed)
+            };
+            if should_save {
+                spawn_save_snapshot(app.clone());
+            }
         }
     });
 }
@@ -2373,6 +2711,8 @@ fn spawn_progressive_silent_index(app: AppHandle) {
         };
         if should_deep {
             spawn_deep_index_refresh(app.clone(), ordered_vols, generation);
+        } else {
+            spawn_save_snapshot(app.clone());
         }
     });
 }
@@ -2431,6 +2771,8 @@ fn spawn_background_custom_reindex(app: AppHandle, roots: Vec<PathBuf>) {
 
         if need_deep_pass {
             spawn_deep_index_refresh(app.clone(), roots, generation);
+        } else {
+            spawn_save_snapshot(app.clone());
         }
     });
 }
@@ -2562,6 +2904,7 @@ fn spawn_embedded_watcher_loop(app: AppHandle) {
 
             // 仅在窗口当前可见时主动推送刷新，后台隐藏期间零 WebView 唤醒开销
             if let Some(stats) = updated_stats {
+                state.snapshot_dirty.store(true, Ordering::Relaxed);
                 let visible = app
                     .get_webview_window("main")
                     .and_then(|w| w.is_visible().ok())
@@ -2751,31 +3094,103 @@ pub fn run() {
                     return;
                 }
 
-                let use_progressive_all = {
+                let (use_progressive_all, persist_enabled, configured_roots) = {
                     let state = handle.state::<AppState>();
-                    state.index_all_volumes.load(Ordering::Relaxed)
+                    let roots = state
+                        .configured_roots
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| default_initial_roots());
+                    (
+                        state.index_all_volumes.load(Ordering::Relaxed),
+                        state.persist_index_snapshot.load(Ordering::Relaxed),
+                        roots,
+                    )
                 };
 
+                // 优先尝试从本地 LZ4 压缩快照秒级冷启动（<200ms 立即可搜）
+                if persist_enabled {
+                    if let Some(snap_path) = default_snapshot_path() {
+                        if snap_path.is_file() {
+                            let snap_path_clone = snap_path.clone();
+                            let loaded_res = tauri::async_runtime::spawn_blocking(move || {
+                                FileIndex::load_snapshot(&snap_path_clone)
+                            })
+                            .await;
+                            if let Ok(Ok(loaded)) = loaded_res {
+                                let stats = loaded.index.stats();
+                                let snap_roots: Vec<PathBuf> =
+                                    loaded.index.roots().to_vec();
+                                let roots_valid = !snap_roots.is_empty()
+                                    && snap_roots.iter().any(|r| r.exists());
+                                if stats.total_entries > 0 && roots_valid {
+                                    let state = handle.state::<AppState>();
+                                    if let Ok(mut guard) = state.index.write() {
+                                        *guard = loaded.index;
+                                    }
+                                    if let Ok(mut guard) = state.configured_roots.write() {
+                                        *guard = snap_roots.clone();
+                                    }
+                                    state.indexing_initial.store(false, Ordering::Relaxed);
+                                    state.loaded_from_snapshot.store(true, Ordering::Relaxed);
+                                    state
+                                        .snapshot_size_bytes
+                                        .store(loaded.file_size_bytes, Ordering::Relaxed);
+                                    state
+                                        .snapshot_saved_unix_ms
+                                        .store(loaded.saved_unix_ms, Ordering::Relaxed);
+                                    sync_embedded_watcher(&handle, snap_roots.clone());
+                                    if let (Ok(idx_guard), Ok(mut apps_guard)) =
+                                        (state.index.read(), state.apps.write())
+                                    {
+                                        enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
+                                            idx_guard.get_by_path(dir).map(|n| n.effective_size())
+                                        });
+                                    }
+                                    info!(
+                                        "FileX 本地快照冷启动秒载就绪: {} 项（{:.2} MB），耗时 {} ms",
+                                        stats.total_entries,
+                                        loaded.file_size_bytes as f64 / (1024.0 * 1024.0),
+                                        loaded.load_duration_ms
+                                    );
+                                    let _ = handle.emit("filex://index-ready", &stats);
+
+                                    let reconcile_roots = if use_progressive_all {
+                                        let vols = ordered_local_volumes_for_bg();
+                                        if vols.is_empty() {
+                                            snap_roots
+                                        } else {
+                                            vols
+                                        }
+                                    } else {
+                                        configured_roots
+                                    };
+                                    spawn_background_snapshot_reconcile(
+                                        handle.clone(),
+                                        reconcile_roots,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if use_progressive_all {
-                    info!("未检测到运行中的 filex-service，启动三阶段无感后台静默建索（高频目录秒开 -> 逐盘静默扩展全盘 -> 体积补全）");
+                    info!("未命中本地快照，启动三阶段无感后台静默建索（高频目录秒开 -> 逐盘静默扩展 -> 重型目录体积汇总）");
                     spawn_progressive_silent_index(handle.clone());
                 } else {
-                    info!("未检测到运行中的 filex-service，按自定义范围启动后台静默建索");
-                    let roots = {
-                        let state = handle.state::<AppState>();
-                        state
-                            .configured_roots
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| default_initial_roots())
-                    };
-                    spawn_background_custom_reindex(handle.clone(), roots);
+                    info!("未命中本地快照，按自定义范围启动后台静默建索");
+                    spawn_background_custom_reindex(handle.clone(), configured_roots);
                 }
             });
 
             // macOS 桌面端启动内置 FSEvents 实时增量同步循环（内置引擎直接感知文件增删改，免装独立服务）
             #[cfg(target_os = "macos")]
             spawn_embedded_watcher_loop(app.handle().clone());
+
+            // 定期将增量变更后的内存索引异步刷盘，确保下次重启零重扫秒开
+            spawn_periodic_snapshot_saver(app.handle().clone());
 
             // 启动 4 秒后静默检查一次新版本（无感不打扰，发现新版本时在前端浮现一键更新入口）
             let update_handle = app.handle().clone();
