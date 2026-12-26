@@ -1311,8 +1311,11 @@ async fn list_installed_apps(
     refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Vec<InstalledApp>, String> {
+    // Windows 下 `filex-service` 以 LocalSystem 运行于会话 0，看不到当前用户的 HKCU 与开始菜单快捷方式，
+    // 因此 Windows 桌面端始终在当前用户会话中本地扫描应用列表；非 Windows 平台仍可按需复用 IPC 列表。
+    #[cfg(not(windows))]
     if !refresh.unwrap_or(false) && state.service_connected.load(Ordering::Relaxed) {
-        if let Some(IpcResponse::Apps(apps)) = state
+        if let Some(IpcResponse::Apps { apps }) = state
             .try_ipc(IpcRequest::ListApps {
                 query: query.clone(),
             })

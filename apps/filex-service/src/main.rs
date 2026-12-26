@@ -178,7 +178,7 @@ impl ServiceEngine {
                 enrich_apps_with_size_lookup(&mut apps, |dir| {
                     guard.get_by_path(dir).map(|n| n.effective_size())
                 });
-                IpcResponse::Apps(apps)
+                IpcResponse::Apps { apps }
             }
         }
     }

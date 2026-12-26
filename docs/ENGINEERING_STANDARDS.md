@@ -16,16 +16,18 @@ FileX 的定位是极轻、极净、零负担的本地工具，任何情况下�
 | --- | --- | --- | --- |
 | Windows | `%APPDATA%\FileX\settings.json` | 索引范围、快捷键、窗口偏好设置 | < 16 KB |
 | Windows | `%APPDATA%\FileX\frecency.json` | 本地高频使用排序权重（最多 2000 条） | < 256 KB |
+| Windows（可选） | `%APPDATA%\FileX\index.bin` | LZ4 压缩紧凑索引快照（用于冷启动 <200ms 秒开，设置页可随时关闭并立即删除） | 典型 3–15 MB |
 | Windows | `%LOCALAPPDATA%\com.filex.desktop\` | Tauri / WebView2 运行缓存（系统组件产生） | 系统管理 |
 | Windows（可选） | SCM 服务 `FileXIndexService` | 仅在用户主动启用“极速全盘服务”时注册，直接指向 `$INSTDIR\filex-service.exe`，**严禁**复制副本到系统目录 | 0 额外副本 |
 | macOS | `~/.config/filex/settings.json` | 用户偏好设置 | < 16 KB |
 | macOS | `~/.config/filex/frecency.json` | 本地高频使用排序权重 | < 256 KB |
+| macOS（可选） | `~/.config/filex/index.bin` | LZ4 压缩紧凑索引快照（设置页可随时关闭并立即删除） | 典型 3–15 MB |
 | macOS | `~/Library/{Caches,WebKit}/com.filex.desktop` | WKWebView 系统缓存 | 系统管理 |
 
-### 1.2 索引内存优先原则（不制造磁盘负担）
+### 1.2 索引内存优先与紧凑快照原则（不制造磁盘负担）
 
-- 文件索引（`FileIndex`）采用紧凑父指针树结构**常驻内存**，默认**不落盘**生成数百 MB 的 SQLite/倒排索引库文件，关闭进程即彻底释放。
-- 禁止无上限写入运行日志、崩溃转储、缩略图缓存到用户磁盘。
+- 文件索引（`FileIndex`）采用紧凑父指针树结构**常驻内存**，**严禁**写入数百 MB 的 SQLite / 倒排索引库或无上限运行日志、崩溃转储、缩略图缓存。
+- 仅在内置引擎且用户开启「持久化压缩索引快照」时，允许在用户配置目录原子写入单个 LZ4 压缩快照 `index.bin`（关闭开关时必须立即删除，卸载时随 `%APPDATA%\FileX` 一并彻底清理）；连接 Windows `filex-service` 时直接由 `$MFT` 秒级常驻内存，不重复落盘快照。
 
 ### 1.3 卸载必须彻底无痕（与自动更新严格区分）
 

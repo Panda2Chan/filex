@@ -288,7 +288,7 @@ pub enum IpcResponse {
     WatcherStatus(WatcherStatus),
     Search(SearchResponse),
     Storage(StorageOverview),
-    Apps(Vec<InstalledApp>),
+    Apps { apps: Vec<InstalledApp> },
     Error { message: String },
 }
 
@@ -324,5 +324,75 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.50 KB");
         assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
         assert_eq!(format_bytes(256 * 1024 * 1024 * 1024), "256 GB");
+    }
+
+    #[test]
+    fn ipc_response_all_variants_roundtrip_json() {
+        let samples = vec![
+            IpcResponse::Pong {
+                version: "0.2.0".into(),
+            },
+            IpcResponse::Stats(IndexStats {
+                roots: vec![r"C:\".into()],
+                scanner_backend: "ntfs-mft-direct".into(),
+                total_entries: 10,
+                total_files: 8,
+                total_dirs: 2,
+                total_size: 4096,
+                scan_duration_ms: 12,
+                last_updated_unix_ms: 1_700_000_000_000,
+            }),
+            IpcResponse::WatcherStatus(WatcherStatus::default()),
+            IpcResponse::Search(SearchResponse {
+                hits: Vec::new(),
+                total_matched: 0,
+                elapsed_us: 100,
+                indexed_entries: 10,
+            }),
+            IpcResponse::Storage(StorageOverview {
+                current_path: r"C:\".into(),
+                parent_path: None,
+                total_size: 4096,
+                children: Vec::new(),
+                disks: Vec::new(),
+            }),
+            IpcResponse::Apps {
+                apps: vec![InstalledApp {
+                    id: "test:filex".into(),
+                    name: "FileX".into(),
+                    publisher: Some("PanChan".into()),
+                    version: Some("0.2.0".into()),
+                    install_date: None,
+                    install_location: Some(r"E:\filex".into()),
+                    executable_path: Some(r"E:\filex\filex-desktop.exe".into()),
+                    uninstall_command: None,
+                    quiet_uninstall_command: None,
+                    uninstaller_path: None,
+                    registry_key_path: None,
+                    install_size: Some(1024),
+                    is_portable: false,
+                    has_uninstaller: false,
+                    source: "test".into(),
+                    key_files: Vec::new(),
+                }],
+            },
+            IpcResponse::Error {
+                message: "boom".into(),
+            },
+        ];
+
+        for resp in samples {
+            let encoded = serde_json::to_string(&resp)
+                .unwrap_or_else(|e| panic!("failed to serialize IpcResponse {resp:?}: {e}"));
+            let decoded: IpcResponse = serde_json::from_str(&encoded)
+                .unwrap_or_else(|e| panic!("failed to deserialize IpcResponse {encoded}: {e}"));
+            match (resp, decoded) {
+                (IpcResponse::Apps { apps: a }, IpcResponse::Apps { apps: b }) => {
+                    assert_eq!(a.len(), b.len());
+                    assert_eq!(a[0].name, b[0].name);
+                }
+                _ => {}
+            }
+        }
     }
 }
