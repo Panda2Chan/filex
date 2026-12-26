@@ -9,11 +9,16 @@
 </p>
 
 <p align="center">
+  <a href="https://filex.panchan.top"><img src="https://img.shields.io/badge/Website-filex.panchan.top-F6821F?style=flat-square&logo=cloudflare&logoColor=white" alt="Website" /></a>
   <a href="https://github.com/Panda2Chan/filex/releases"><img src="https://img.shields.io/github/v/release/Panda2Chan/filex?style=flat-square&color=38BDF8&label=Release" alt="Release" /></a>
   <a href="https://github.com/Panda2Chan/filex/actions"><img src="https://img.shields.io/github/actions/workflow/status/Panda2Chan/filex/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
   <img src="https://img.shields.io/badge/Rust-Core_Engine-000000?style=flat-square&logo=rust" alt="Rust" />
   <img src="https://img.shields.io/badge/Tauri_2.0-React_19-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri 2.0" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  🌐 <b>官方网站与在线交互演示</b>：<a href="https://filex.panchan.top"><b>https://filex.panchan.top</b></a>
 </p>
 
 <p align="center">
@@ -78,7 +83,8 @@ filex/
 │   └── filex-cli/           # 命令行引擎工具（scan / search / storage / apps）
 └── apps/
     ├── filex-service/       # 后台常驻索引服务 & Windows Service (SCM) 托管（免 UAC 弹窗）
-    └── filex-desktop/       # Tauri 2.0 + React 19 + TypeScript + Tailwind CSS v4 桌面端
+    ├── filex-desktop/       # Tauri 2.0 + React 19 + TypeScript + Tailwind CSS v4 桌面端（内置自动更新）
+    └── filex-web/           # 官方落地页与在线交互演示网站（https://filex.panchan.top）
 ```
 
 ---
@@ -87,7 +93,7 @@ filex/
 
 ### 直接下载安装包
 
-前往 [GitHub Releases](https://github.com/Panda2Chan/filex/releases) 下载对应平台的预构建安装包：
+前往官网 **[https://filex.panchan.top](https://filex.panchan.top)**（自动同步最新版本直链）或 [GitHub Releases](https://github.com/Panda2Chan/filex/releases) 下载对应平台的预构建安装包：
 - **Windows**：`.msi` / `.exe` 桌面安装器，以及包含 `filex-service.exe` 与 `filex.exe` 的便携包；
 - **macOS (Apple Silicon)**：`.dmg` 桌面镜像与 CLI/服务包。
 

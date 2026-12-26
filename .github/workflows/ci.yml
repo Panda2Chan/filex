@@ -5,12 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-check:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # 使用 windows-latest + ubuntu-latest 覆盖 Windows 与 Unix 双端核心单测，
+        # 避免与 Release 工作流争抢 GitHub 免费 macos-latest ARM64 队列导致 15 分钟超时取消
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,9 +28,6 @@ jobs:
 
   frontend-check:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/filex-desktop
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -34,6 +37,16 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: apps/filex-desktop/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile || pnpm install
-      - run: pnpm build
+          cache-dependency-path: |
+            apps/filex-desktop/pnpm-lock.yaml
+            apps/filex-web/pnpm-lock.yaml
+      - name: Build filex-desktop frontend
+        working-directory: apps/filex-desktop
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
+      - name: Build filex-web official site
+        working-directory: apps/filex-web
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build

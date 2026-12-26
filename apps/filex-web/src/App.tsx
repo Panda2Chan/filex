@@ -15,21 +15,8 @@ import {
 } from 'lucide-react';
 import { AppWorkbenchSection } from './components/AppWorkbenchSection';
 import { LiveDemoConsole } from './components/LiveDemoConsole';
-import {
-  AUTHOR_URL,
-  MACOS_ASSETS,
-  RELEASE_TAG,
-  RELEASE_URL,
-  REPO_URL,
-  WINDOWS_ASSETS,
-} from './data/releases';
-
-const METRICS = [
-  { value: '4.54 MB', label: 'Windows 安装器（含内置后台服务）' },
-  { value: '156 µs', label: '万级内存索引实测检索耗时' },
-  { value: '4.93 MB', label: 'macOS Apple Silicon DMG' },
-  { value: '32 / 32', label: '跨平台 Rust 核心单元测试' },
-];
+import { AUTHOR_URL, REPO_URL } from './data/releases';
+import { useLatestRelease } from './hooks/useLatestRelease';
 
 const SYNTAX_EXAMPLES = [
   {
@@ -46,44 +33,60 @@ const SYNTAX_EXAMPLES = [
   },
 ];
 
-const COMPARISON_ROWS = [
-  {
-    feature: '悬浮命令面板 & 现代暗色 UI',
-    filex: '原生全键盘悬浮窗 + 多屏鼠标跟随',
-    legacy: '传统 Win32 表格，需额外叠装启动器',
-  },
-  {
-    feature: '文件夹实时汇总体积 & Treemap',
-    filex: '内存目录树 O(depth) 增量更新 + 交互树图',
-    legacy: '需再切去 WizTree / SpaceSniffer 扫盘',
-  },
-  {
-    feature: '应用主 exe / 卸载程序 / 残留清理',
-    filex: '注册表 + .lnk + MSIX 聚合，安全移至回收站',
-    legacy: '需再切去控制面板或第三方卸载软件',
-  },
-  {
-    feature: '安装包体积与后台资源占用',
-    filex: 'Rust + Tauri 2.0，4.54 MB 含内置后台服务，纯内存不落盘',
-    legacy: 'Electron 类效率工具动辄 80~150 MB',
-  },
-  {
-    feature: '首开建索与彻底无痕卸载',
-    filex: '首秒先搜高频目录、后台逐盘静默扩盘；卸载自动清服务与配置，零残留',
-    legacy: '首次打开卡全盘扫盘，或卸载后残留系统服务、缓存库与目录垃圾',
-  },
-];
-
 export function App() {
   const [syntaxIdx, setSyntaxIdx] = useState(0);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const { tag: releaseTag, releaseUrl, windowsAssets, macosAssets } = useLatestRelease();
 
   const detectedOs = useMemo<'mac' | 'win'>(() => {
     if (typeof navigator === 'undefined') return 'win';
     return /mac/i.test(navigator.platform || navigator.userAgent) ? 'mac' : 'win';
   }, []);
 
-  const primaryDownload = detectedOs === 'mac' ? MACOS_ASSETS[0] : WINDOWS_ASSETS[0];
+  const primaryDownload = detectedOs === 'mac' ? macosAssets[0] : windowsAssets[0];
+  const winSetupSize = windowsAssets[0]?.size ?? '4.54 MB';
+  const macDmgSize = macosAssets[0]?.size ?? '4.93 MB';
+
+  const metrics = useMemo(
+    () => [
+      { value: winSetupSize, label: 'Windows 安装器（含内置后台服务）' },
+      { value: '156 µs', label: '万级内存索引实测检索耗时' },
+      { value: macDmgSize, label: 'macOS Apple Silicon DMG' },
+      { value: '32 / 32', label: '跨平台 Rust 核心单元测试' },
+    ],
+    [winSetupSize, macDmgSize],
+  );
+
+  const comparisonRows = useMemo(
+    () => [
+      {
+        feature: '悬浮命令面板 & 现代暗色 UI',
+        filex: '原生全键盘悬浮窗 + 多屏鼠标跟随',
+        legacy: '传统 Win32 表格，需额外叠装启动器',
+      },
+      {
+        feature: '文件夹实时汇总体积 & Treemap',
+        filex: '内存目录树 O(depth) 增量更新 + 交互树图',
+        legacy: '需再切去 WizTree / SpaceSniffer 扫盘',
+      },
+      {
+        feature: '应用主 exe / 卸载程序 / 残留清理',
+        filex: '注册表 + .lnk + MSIX 聚合，安全移至回收站',
+        legacy: '需再切去控制面板或第三方卸载软件',
+      },
+      {
+        feature: '安装包体积与自动更新',
+        filex: `Rust + Tauri 2.0，${winSetupSize} 含内置后台服务与 Ed25519 一键更新`,
+        legacy: 'Electron 类效率工具动辄 80~150 MB',
+      },
+      {
+        feature: '首开建索与彻底无痕卸载',
+        filex: '首秒先搜高频目录、后台逐盘静默扩盘；卸载自动清服务与配置，零残留',
+        legacy: '首次打开卡全盘扫盘，或卸载后残留系统服务、缓存库与目录垃圾',
+      },
+    ],
+    [winSetupSize],
+  );
 
   const copyCommand = (cmd: string) => {
     void navigator.clipboard?.writeText(cmd);
@@ -100,7 +103,7 @@ export function App() {
             <img src="/filex-mark.svg" alt="FileX" className="w-7 h-7" />
             <span className="font-semibold text-[17px] tracking-tight text-[#101418]">FileX</span>
             <span className="hidden sm:inline-block text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#FFF6ED] text-[#C2410C] border border-[#FED7AA]">
-              {RELEASE_TAG}
+              {releaseTag}
             </span>
           </a>
 
@@ -134,7 +137,7 @@ export function App() {
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-sm font-medium bg-[#D94E00] text-white hover:bg-[#B84100] transition-colors whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
-              下载 {RELEASE_TAG}
+              下载 {releaseTag}
             </a>
           </div>
         </div>
@@ -148,13 +151,13 @@ export function App() {
               {/* 左侧价值主张（严格控制 4 元素，首屏完整可见） */}
               <div className="lg:col-span-5 space-y-6">
                 <a
-                  href={RELEASE_URL}
+                  href={releaseUrl}
                   target="_blank"
                   rel="noreferrer"
                   className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-[#FFF6ED] border border-[#FED7AA] text-xs font-medium text-[#C2410C] hover:border-[#F6821F] transition-colors"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-[#F6821F]" />
-                  {RELEASE_TAG} 开源发布 · Windows / macOS
+                  {releaseTag} 开源发布 · Windows / macOS
                   <ArrowRight className="w-3.5 h-3.5" />
                 </a>
 
@@ -165,7 +168,7 @@ export function App() {
                 </h1>
 
                 <p className="text-base lg:text-[17px] text-[#525D6D] leading-relaxed max-w-[46ch]">
-                  基于 Rust 与 Tauri 2.0 打造的原生桌面检索工具。首秒可搜、后台静默全盘建索，将应用解剖清理、磁盘 Treemap 与内置免 UAC 服务融进 4.54 MB 安装包，卸载零残留。
+                  基于 Rust 与 Tauri 2.0 打造的原生桌面检索工具。首秒可搜、后台静默全盘建索，将应用解剖清理、磁盘 Treemap 与内置免 UAC 服务融进 {winSetupSize} 安装包，卸载零残留。
                 </p>
 
                 <div className="space-y-3 pt-1">
@@ -208,7 +211,7 @@ export function App() {
         <section className="border-b border-[#E4E7EC] bg-[#FAFBFD]">
           <div className="max-w-7xl mx-auto px-6">
             <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#E4E7EC]">
-              {METRICS.map((m) => (
+              {metrics.map((m) => (
                 <div key={m.label} className="py-7 lg:px-6 first:lg:pl-0">
                   <div className="text-2xl lg:text-3xl font-semibold tracking-tight text-[#101418] tabular-nums">
                     {m.value}
@@ -397,7 +400,7 @@ export function App() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E4E7EC]">
-                  {COMPARISON_ROWS.map((row) => (
+                  {comparisonRows.map((row) => (
                     <tr key={row.feature} className="hover:bg-[#FAFBFD]/70">
                       <td className="py-4 px-5 font-medium text-[#101418]">{row.feature}</td>
                       <td className="py-4 px-5 text-[#101418] font-medium">{row.filex}</td>
@@ -475,14 +478,14 @@ filex-service.exe install`}
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div className="max-w-2xl">
                 <h2 className="text-3xl md:text-4xl font-semibold tracking-tight text-[#101418]">
-                  下载 FileX {RELEASE_TAG}
+                  下载 FileX {releaseTag}
                 </h2>
                 <p className="mt-2.5 text-base text-[#525D6D]">
-                  所有安装包均由 GitHub Actions 在官方 Windows / macOS Runner 上公开构建，MIT 协议免费开源。
+                  页面自动同步 GitHub Releases 最新版本直链，所有安装包均由官方 Runner 公开构建，MIT 协议免费开源。
                 </p>
               </div>
               <a
-                href={RELEASE_URL}
+                href={releaseUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 text-sm font-medium text-[#D94E00] hover:text-[#B84100]"
@@ -503,11 +506,11 @@ filex-service.exe install`}
                       <p className="text-xs text-[#525D6D]">支持 Windows 10 / 11 · 原生 NTFS $MFT 与 USN 引擎</p>
                     </div>
                   </div>
-                  <span className="text-xs font-mono text-[#525D6D]">{RELEASE_TAG}</span>
+                  <span className="text-xs font-mono text-[#525D6D]">{releaseTag}</span>
                 </div>
 
                 <div className="space-y-2.5">
-                  {WINDOWS_ASSETS.map((asset) => (
+                  {windowsAssets.map((asset) => (
                     <a
                       key={asset.name}
                       href={asset.url}
@@ -553,11 +556,11 @@ filex-service.exe install`}
                       <p className="text-xs text-[#525D6D]">支持 M1 / M2 / M3 / M4 · 后台无 Dock 纯色菜单栏</p>
                     </div>
                   </div>
-                  <span className="text-xs font-mono text-[#525D6D]">{RELEASE_TAG}</span>
+                  <span className="text-xs font-mono text-[#525D6D]">{releaseTag}</span>
                 </div>
 
                 <div className="space-y-2.5">
-                  {MACOS_ASSETS.map((asset) => (
+                  {macosAssets.map((asset) => (
                     <a
                       key={asset.name}
                       href={asset.url}
@@ -605,7 +608,7 @@ filex-service.exe install`}
             <a href={REPO_URL} target="_blank" rel="noreferrer" className="hover:text-[#101418]">
               GitHub 仓库
             </a>
-            <a href={RELEASE_URL} target="_blank" rel="noreferrer" className="hover:text-[#101418]">
+            <a href={releaseUrl} target="_blank" rel="noreferrer" className="hover:text-[#101418]">
               Releases
             </a>
             <a
