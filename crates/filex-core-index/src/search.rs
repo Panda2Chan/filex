@@ -553,44 +553,50 @@ mod tests {
 
     #[test]
     fn frecency_prefilter_boosts_only_exact_path_including_roots() {
+        let root = PathBuf::from("/Users/demo/Downloads");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let file_a = dir_a.join("report.pdf");
+        let file_b = dir_b.join("report.pdf");
+
         let index = FileIndex::build_from_entries(
-            vec![PathBuf::from("/Users/demo/Downloads")],
+            vec![root.clone()],
             vec![
                 RawEntry {
-                    path: PathBuf::from("/Users/demo/Downloads"),
+                    path: root.clone(),
                     parent_path: None,
-                    name: "/Users/demo/Downloads".into(),
+                    name: root.to_string_lossy().into_owned(),
                     kind: EntryKind::Directory,
                     own_size: 0,
                     modified_unix_ms: None,
                 },
                 RawEntry {
-                    path: PathBuf::from("/Users/demo/Downloads/a"),
-                    parent_path: Some(PathBuf::from("/Users/demo/Downloads")),
+                    path: dir_a.clone(),
+                    parent_path: Some(root.clone()),
                     name: "a".into(),
                     kind: EntryKind::Directory,
                     own_size: 0,
                     modified_unix_ms: None,
                 },
                 RawEntry {
-                    path: PathBuf::from("/Users/demo/Downloads/b"),
-                    parent_path: Some(PathBuf::from("/Users/demo/Downloads")),
+                    path: dir_b.clone(),
+                    parent_path: Some(root.clone()),
                     name: "b".into(),
                     kind: EntryKind::Directory,
                     own_size: 0,
                     modified_unix_ms: None,
                 },
                 RawEntry {
-                    path: PathBuf::from("/Users/demo/Downloads/a/report.pdf"),
-                    parent_path: Some(PathBuf::from("/Users/demo/Downloads/a")),
+                    path: file_a,
+                    parent_path: Some(dir_a),
                     name: "report.pdf".into(),
                     kind: EntryKind::File,
                     own_size: 5_000,
                     modified_unix_ms: None,
                 },
                 RawEntry {
-                    path: PathBuf::from("/Users/demo/Downloads/b/report.pdf"),
-                    parent_path: Some(PathBuf::from("/Users/demo/Downloads/b")),
+                    path: file_b.clone(),
+                    parent_path: Some(dir_b),
                     name: "report.pdf".into(),
                     kind: EntryKind::File,
                     own_size: 1_000,
@@ -601,9 +607,11 @@ mod tests {
             1,
         );
 
+        let file_b_str = file_b.to_string_lossy().into_owned();
+        let root_str = root.to_string_lossy().into_owned();
         let mut store = FrecencyStore::default();
-        store.record_open("/Users/demo/Downloads/b/report.pdf", Some("report"));
-        store.record_open("/Users/demo/Downloads", Some("downloads"));
+        store.record_open(&file_b_str, Some("report"));
+        store.record_open(&root_str, Some("downloads"));
 
         let resp = index.search_with_frecency(
             &SearchQuery {
@@ -615,7 +623,7 @@ mod tests {
         );
         assert_eq!(resp.hits.len(), 2);
         // b/report.pdf 体积更小，但因 Frecency 精确路径加权排在第一位；同名 a/report.pdf 不应被误加权
-        assert_eq!(resp.hits[0].path, "/Users/demo/Downloads/b/report.pdf");
+        assert_eq!(resp.hits[0].path, file_b_str);
         assert!(resp.hits[0].score > resp.hits[1].score);
 
         let root_resp = index.search_with_frecency(
@@ -632,10 +640,11 @@ mod tests {
 
     #[test]
     fn parallel_top_k_is_deterministic_and_exact_on_large_index() {
+        let bench_root = PathBuf::from("/bench");
         let total_files = 25_000usize;
         let mut entries = Vec::with_capacity(total_files + 1);
         entries.push(RawEntry {
-            path: PathBuf::from("/bench"),
+            path: bench_root.clone(),
             parent_path: None,
             name: "/bench".into(),
             kind: EntryKind::Directory,
@@ -649,8 +658,8 @@ mod tests {
                 format!("file_{i:05}.dat")
             };
             entries.push(RawEntry {
-                path: PathBuf::from(format!("/bench/{name}")),
-                parent_path: Some(PathBuf::from("/bench")),
+                path: bench_root.join(&name),
+                parent_path: Some(bench_root.clone()),
                 name,
                 kind: EntryKind::File,
                 own_size: (i as u64 + 1) * 10,
@@ -658,9 +667,9 @@ mod tests {
             });
         }
 
-        let index = FileIndex::build_from_entries(vec![PathBuf::from("/bench")], entries, "test", 1);
+        let index = FileIndex::build_from_entries(vec![bench_root.clone()], entries, "test", 1);
         let mut store = FrecencyStore::default();
-        store.record_open("/bench/胖陈小铺广告素材.jpeg", Some("素材"));
+        store.record_open(&bench_root.join("胖陈小铺广告素材.jpeg").to_string_lossy(), Some("素材"));
 
         // 中文精确搜索不受大索引规模影响
         let zh_resp = index.search_with_frecency(
