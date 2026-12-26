@@ -5,6 +5,8 @@ pub mod ntfs_win;
 use std::path::PathBuf;
 
 pub use fallback::{strip_windows_verbatim_prefix, ParallelWalkScanner};
+#[cfg(target_os = "macos")]
+pub(crate) use fallback::ALWAYS_PRUNE_DIR_NAMES;
 #[cfg(windows)]
 pub use ntfs_win::NtfsMftScanner;
 

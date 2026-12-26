@@ -5,12 +5,16 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Mutex};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use filex_app_analyzer::{
     discover_installed_apps, enrich_apps_with_size_lookup, scan_app_residuals,
 };
+#[cfg(target_os = "macos")]
+use filex_core_index::IncrementalWatcher;
 use filex_core_index::{
     analyze_space_killers, inspect_storage, strip_windows_verbatim_prefix, FileIndex,
     FrecencyStore, ParallelWalkScanner, RawEntry, SmartScanner, VolumeScanner,
@@ -115,6 +119,11 @@ struct AppState {
     frecency: RwLock<FrecencyStore>,
     index: RwLock<FileIndex>,
     apps: RwLock<Vec<InstalledApp>>,
+    /// macOS 桌面端内置引擎原生 FSEvents 实时监听器（免提权零轮询）
+    #[cfg(target_os = "macos")]
+    embedded_watcher: Arc<Mutex<Option<IncrementalWatcher>>>,
+    #[cfg(target_os = "macos")]
+    embedded_watcher_status: RwLock<WatcherStatus>,
 }
 
 impl AppState {
@@ -144,6 +153,16 @@ impl AppState {
             frecency: RwLock::new(frecency),
             index: RwLock::new(FileIndex::default()),
             apps: RwLock::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            embedded_watcher: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            embedded_watcher_status: RwLock::new(WatcherStatus {
+                active: false,
+                backend: "fsevents".into(),
+                watched_roots: Vec::new(),
+                events_applied: 0,
+                last_event_unix_ms: None,
+            }),
         }
     }
 
@@ -192,25 +211,50 @@ async fn get_runtime_status(
     let watcher = match state.try_ipc(IpcRequest::GetWatcherStatus).await {
         Some(IpcResponse::WatcherStatus(ws)) => ws,
         _ => {
-            let mut watched_roots = state
-                .index
-                .read()
-                .map(|g| g.stats().roots)
-                .unwrap_or_default();
-            if watched_roots.is_empty() {
-                if let Ok(configured) = state.configured_roots.read() {
-                    watched_roots = configured
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
+            #[cfg(target_os = "macos")]
+            {
+                let mut status = state
+                    .embedded_watcher_status
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or(WatcherStatus {
+                        active: false,
+                        backend: "fsevents".into(),
+                        watched_roots: Vec::new(),
+                        events_applied: 0,
+                        last_event_unix_ms: None,
+                    });
+                if status.watched_roots.is_empty() {
+                    status.watched_roots = state
+                        .index
+                        .read()
+                        .map(|g| g.stats().roots)
+                        .unwrap_or_default();
                 }
+                status
             }
-            WatcherStatus {
-                active: false,
-                backend: "embedded-static".into(),
-                watched_roots,
-                events_applied: 0,
-                last_event_unix_ms: None,
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut watched_roots = state
+                    .index
+                    .read()
+                    .map(|g| g.stats().roots)
+                    .unwrap_or_default();
+                if watched_roots.is_empty() {
+                    if let Ok(configured) = state.configured_roots.read() {
+                        watched_roots = configured
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                    }
+                }
+                WatcherStatus {
+                    active: false,
+                    backend: "embedded-static".into(),
+                    watched_roots,
+                    events_applied: 0,
+                    last_event_unix_ms: None,
+                }
             }
         }
     };
@@ -1155,10 +1199,12 @@ async fn reindex_paths(
             .map_err(|e| e.to_string())?;
 
     let stats = new_index.stats();
+    let watched_roots: Vec<PathBuf> = stats.roots.iter().map(PathBuf::from).collect();
     {
         let mut guard = state.index.write().map_err(|e| e.to_string())?;
         *guard = new_index;
     }
+    sync_embedded_watcher(&app, watched_roots);
     state.indexing_initial.store(false, Ordering::Relaxed);
     let _ = app.emit("filex://index-ready", &stats);
 
@@ -1944,9 +1990,11 @@ fn spawn_deep_index_refresh(app: AppHandle, roots: Vec<PathBuf>, generation: u64
 
         if let Ok(Ok(deep_index)) = deep_res {
             let stats = deep_index.stats();
+            let watched_roots: Vec<PathBuf> = stats.roots.iter().map(PathBuf::from).collect();
             if let Ok(mut guard) = state.index.write() {
                 *guard = deep_index;
             };
+            sync_embedded_watcher(&app, watched_roots);
             if let (Ok(idx_guard), Ok(mut apps_guard)) = (state.index.read(), state.apps.write()) {
                 enrich_apps_with_size_lookup(&mut apps_guard, |dir| {
                     idx_guard.get_by_path(dir).map(|n| n.effective_size())
@@ -2121,9 +2169,11 @@ fn spawn_progressive_silent_index(app: AppHandle) {
                     return;
                 }
                 let stats = stage1_index.stats();
+                let watched_roots: Vec<PathBuf> = stats.roots.iter().map(PathBuf::from).collect();
                 if let Ok(mut guard) = state.index.write() {
                     *guard = stage1_index;
                 };
+                sync_embedded_watcher(&app, watched_roots);
                 if let (Ok(idx_guard), Ok(mut apps_guard)) =
                     (state.index.read(), state.apps.write())
                 {
@@ -2283,9 +2333,12 @@ fn spawn_progressive_silent_index(app: AppHandle) {
                         return;
                     }
                     let stats = new_index.stats();
+                    let watched_roots: Vec<PathBuf> =
+                        stats.roots.iter().map(PathBuf::from).collect();
                     if let Ok(mut guard) = state.index.write() {
                         *guard = new_index;
                     };
+                    sync_embedded_watcher(&app, watched_roots);
                     if let Ok(mut guard) = state.configured_roots.write() {
                         *guard = stats.roots.iter().map(PathBuf::from).collect();
                     };
@@ -2349,11 +2402,13 @@ fn spawn_background_custom_reindex(app: AppHandle, roots: Vec<PathBuf>) {
         match scan_res {
             Ok(Ok(index)) => {
                 let stats = index.stats();
+                let watched_roots: Vec<PathBuf> = stats.roots.iter().map(PathBuf::from).collect();
                 need_deep_pass = stats.scanner_backend == "parallel-walk-fast"
                     && state.background_deep_index.load(Ordering::Relaxed);
                 if let Ok(mut guard) = state.index.write() {
                     *guard = index;
                 };
+                sync_embedded_watcher(&app, watched_roots);
                 if let (Ok(idx_guard), Ok(mut apps_guard)) =
                     (state.index.read(), state.apps.write())
                 {
@@ -2376,6 +2431,145 @@ fn spawn_background_custom_reindex(app: AppHandle, roots: Vec<PathBuf>) {
 
         if need_deep_pass {
             spawn_deep_index_refresh(app.clone(), roots, generation);
+        }
+    });
+}
+
+/// 同步或重建桌面端内置实时监听器（macOS 下直连原生 CoreServices FSEvents，目录未变时无缝复用现有流）
+fn sync_embedded_watcher(app: &AppHandle, roots: Vec<PathBuf>) {
+    #[cfg(target_os = "macos")]
+    {
+        let clean_roots = clean_and_dedup_roots(roots);
+        if clean_roots.is_empty() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        if state.service_connected.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let mut next_keys: Vec<String> = clean_roots
+            .iter()
+            .map(|p| {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                normalize_compare_path(&canon)
+            })
+            .collect();
+        next_keys.sort();
+        next_keys.dedup();
+
+        // 若已处于活跃的 fsevents 监听且目标根目录集合未变，保留现有监听流与同步计数
+        if let Ok(cur_status) = state.embedded_watcher_status.read() {
+            if cur_status.active && cur_status.backend == "fsevents" {
+                let mut cur_keys: Vec<String> = cur_status
+                    .watched_roots
+                    .iter()
+                    .map(|r| normalize_compare_path(Path::new(r)))
+                    .collect();
+                cur_keys.sort();
+                cur_keys.dedup();
+                if cur_keys == next_keys {
+                    return;
+                }
+            }
+        }
+
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let watcher_res =
+                tauri::async_runtime::spawn_blocking(move || IncrementalWatcher::new(clean_roots))
+                    .await;
+            let Ok(watcher) = watcher_res else {
+                return;
+            };
+            let status = watcher.status();
+            let state = app_handle.state::<AppState>();
+            if state.service_connected.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(mut guard) = state.embedded_watcher.lock() {
+                *guard = Some(watcher);
+            }
+            if let Ok(mut status_guard) = state.embedded_watcher_status.write() {
+                *status_guard = status.clone();
+            }
+            info!(
+                "FileX macOS 内置实时增量监听就绪: backend={}，监听 {} 个根目录",
+                status.backend,
+                status.watched_roots.len()
+            );
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, roots);
+    }
+}
+
+/// 启动 macOS 桌面端内置 FSEvents 增量同步循环（每 600ms 排空内核投递事件，空闲时零磁盘 IO）
+#[cfg(target_os = "macos")]
+fn spawn_embedded_watcher_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(600));
+        loop {
+            interval.tick().await;
+            let state = app.state::<AppState>();
+            if state.service_connected.load(Ordering::Relaxed) {
+                if let Ok(mut guard) = state.embedded_watcher.lock() {
+                    if guard.is_some() {
+                        *guard = None;
+                    }
+                }
+                continue;
+            }
+
+            let watcher_arc = Arc::clone(&state.embedded_watcher);
+            let poll_res = tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = watcher_arc.lock().ok()?;
+                let watcher = guard.as_mut()?;
+                let events = watcher.poll_changes();
+                if events.is_empty() {
+                    return None;
+                }
+                let status = watcher.status();
+                Some((events, status))
+            })
+            .await;
+
+            let Some((events, latest_status)) = poll_res.ok().flatten() else {
+                continue;
+            };
+
+            let mut applied = 0usize;
+            let updated_stats = if let Ok(mut idx) = state.index.write() {
+                for ev in events {
+                    if idx.apply_change(ev) {
+                        applied += 1;
+                    }
+                }
+                if applied > 0 {
+                    Some(idx.stats())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Ok(mut status_guard) = state.embedded_watcher_status.write() {
+                *status_guard = latest_status;
+            }
+
+            // 仅在窗口当前可见时主动推送刷新，后台隐藏期间零 WebView 唤醒开销
+            if let Some(stats) = updated_stats {
+                let visible = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if visible {
+                    let _ = app.emit("filex://index-ready", &stats);
+                }
+            }
         }
     });
 }
@@ -2578,6 +2772,10 @@ pub fn run() {
                     spawn_background_custom_reindex(handle.clone(), roots);
                 }
             });
+
+            // macOS 桌面端启动内置 FSEvents 实时增量同步循环（内置引擎直接感知文件增删改，免装独立服务）
+            #[cfg(target_os = "macos")]
+            spawn_embedded_watcher_loop(app.handle().clone());
 
             // 启动 4 秒后静默检查一次新版本（无感不打扰，发现新版本时在前端浮现一键更新入口）
             let update_handle = app.handle().clone();

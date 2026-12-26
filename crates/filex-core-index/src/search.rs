@@ -5,7 +5,7 @@ use filex_protocol::{EntryKind, SearchHit, SearchQuery, SearchResponse, SortBy};
 use rayon::prelude::*;
 
 use crate::frecency::FrecencyStore;
-use crate::tree::{FileIndex, FileNode};
+use crate::tree::{now_unix_ms, FileIndex, FileNode};
 
 /// 体积过滤条件
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +150,20 @@ impl FileIndex {
         let parsed = parse_query(&query.raw);
         let limit = query.limit.clamp(1, 500);
         let query_lower = query.raw.trim().to_lowercase();
-        let use_frecency = frecency.map(|f| !f.is_empty()).unwrap_or(false);
+        let frecency_names = frecency
+            .filter(|f| !f.is_empty())
+            .map(FrecencyStore::tracked_match_names);
+        let now_ms = if frecency_names.is_some() {
+            now_unix_ms()
+        } else {
+            0
+        };
+
+        let effective_sort = if parsed.is_empty() && query.sort_by == SortBy::Relevance {
+            SortBy::SizeDesc
+        } else {
+            query.sort_by
+        };
 
         let eval_node = |node: &FileNode| -> Option<(u32, u32)> {
             if node.deleted {
@@ -198,12 +211,13 @@ impl FileIndex {
                 score = score.saturating_add(8);
             }
 
-            // 叠加 Frecency 历史偏好权重（仅当已有记录时才拼装路径，零额外开销）
-            if use_frecency {
-                if let Some(store) = frecency {
-                    let full_str = resolved_path_cache
-                        .unwrap_or_else(|| self.resolve_path(node.id).to_string_lossy().into_owned());
-                    let boost = store.score_boost(&full_str, &query_lower);
+            // 叠加 Frecency 历史偏好权重：先用基名集合 O(1) 预过滤，仅对极少数可能命中的节点拼装完整路径
+            if let (Some(store), Some(tracked_names)) = (frecency, frecency_names.as_ref()) {
+                if tracked_names.contains(node.name_lower.as_str()) {
+                    let full_str = resolved_path_cache.unwrap_or_else(|| {
+                        self.resolve_path(node.id).to_string_lossy().into_owned()
+                    });
+                    let boost = store.score_boost_at(&full_str, &query_lower, now_ms);
                     score = score.saturating_add(boost);
                 }
             }
@@ -211,27 +225,73 @@ impl FileIndex {
             Some((node.id, score))
         };
 
-        // 超过 2 万节点时自动启用 rayon 并行过滤，小索引走单线程减少调度开销
-        let mut matched: Vec<(u32, u32)> = if self.nodes.len() >= 20_000 {
-            self.nodes.par_iter().filter_map(eval_node).collect()
-        } else {
-            self.nodes.iter().filter_map(eval_node).collect()
-        };
-
-        let total_matched = matched.len();
-        let effective_sort = if parsed.is_empty() && query.sort_by == SortBy::Relevance {
-            SortBy::SizeDesc
-        } else {
-            query.sort_by
-        };
-
-        matched.sort_unstable_by(|&(id_a, score_a), &(id_b, score_b)| {
+        let cmp = |&(id_a, score_a): &(u32, u32), &(id_b, score_b): &(u32, u32)| {
             let a = &self.nodes[id_a as usize];
             let b = &self.nodes[id_b as usize];
             compare_hits(a, score_a, b, score_b, effective_sort)
-        });
+        };
+        let prune_threshold = limit.saturating_mul(8).max(64);
 
-        let hits = matched
+        // 单遍扫描同时统计有效节点数、总命中数与 Top-K 候选（避免百万级分配与 O(N log N) 全量排序）
+        let (indexed_entries, total_matched, mut top_candidates) = if self.nodes.len() >= 20_000 {
+            self.nodes
+                .par_iter()
+                .fold(
+                    || (0usize, 0usize, Vec::<(u32, u32)>::with_capacity(prune_threshold)),
+                    |mut acc, node| {
+                        if node.deleted {
+                            return acc;
+                        }
+                        acc.0 += 1;
+                        if let Some(hit) = eval_node(node) {
+                            acc.1 += 1;
+                            acc.2.push(hit);
+                            if acc.2.len() >= prune_threshold {
+                                trim_top_k(&mut acc.2, limit, &cmp);
+                            }
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || (0usize, 0usize, Vec::new()),
+                    |mut a, mut b| {
+                        a.0 += b.0;
+                        a.1 += b.1;
+                        if a.2.len() < b.2.len() {
+                            std::mem::swap(&mut a.2, &mut b.2);
+                        }
+                        a.2.extend(b.2);
+                        if a.2.len() >= prune_threshold {
+                            trim_top_k(&mut a.2, limit, &cmp);
+                        }
+                        a
+                    },
+                )
+        } else {
+            let mut live = 0usize;
+            let mut matched = 0usize;
+            let mut top = Vec::with_capacity(prune_threshold.min(self.nodes.len()));
+            for node in &self.nodes {
+                if node.deleted {
+                    continue;
+                }
+                live += 1;
+                if let Some(hit) = eval_node(node) {
+                    matched += 1;
+                    top.push(hit);
+                    if top.len() >= prune_threshold {
+                        trim_top_k(&mut top, limit, &cmp);
+                    }
+                }
+            }
+            (live, matched, top)
+        };
+
+        trim_top_k(&mut top_candidates, limit, &cmp);
+        top_candidates.sort_unstable_by(&cmp);
+
+        let hits = top_candidates
             .into_iter()
             .take(limit)
             .map(|(id, score)| self.build_hit(id, score))
@@ -241,7 +301,7 @@ impl FileIndex {
             hits,
             total_matched,
             elapsed_us: start.elapsed().as_micros() as u64,
-            indexed_entries: self.nodes.iter().filter(|n| !n.deleted).count(),
+            indexed_entries,
         }
     }
 
@@ -276,6 +336,18 @@ impl FileIndex {
     }
 }
 
+#[inline]
+fn trim_top_k(
+    buf: &mut Vec<(u32, u32)>,
+    limit: usize,
+    cmp: &impl Fn(&(u32, u32), &(u32, u32)) -> Ordering,
+) {
+    if buf.len() > limit {
+        buf.select_nth_unstable_by(limit, cmp);
+        buf.truncate(limit);
+    }
+}
+
 fn compare_hits(
     a: &FileNode,
     score_a: u32,
@@ -287,21 +359,33 @@ fn compare_hits(
         SortBy::Relevance => score_b
             .cmp(&score_a)
             .then_with(|| b.effective_size().cmp(&a.effective_size()))
-            .then_with(|| a.name_lower.len().cmp(&b.name_lower.len())),
+            .then_with(|| a.name_lower.len().cmp(&b.name_lower.len()))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+            .then_with(|| a.id.cmp(&b.id)),
         SortBy::SizeDesc => b
             .effective_size()
             .cmp(&a.effective_size())
-            .then_with(|| score_b.cmp(&score_a)),
+            .then_with(|| score_b.cmp(&score_a))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+            .then_with(|| a.id.cmp(&b.id)),
         SortBy::SizeAsc => a
             .effective_size()
             .cmp(&b.effective_size())
-            .then_with(|| score_b.cmp(&score_a)),
+            .then_with(|| score_b.cmp(&score_a))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+            .then_with(|| a.id.cmp(&b.id)),
         SortBy::ModifiedDesc => b
             .modified_unix_ms
             .unwrap_or(0)
             .cmp(&a.modified_unix_ms.unwrap_or(0))
-            .then_with(|| score_b.cmp(&score_a)),
-        SortBy::NameAsc => a.name_lower.cmp(&b.name_lower),
+            .then_with(|| score_b.cmp(&score_a))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+            .then_with(|| a.id.cmp(&b.id)),
+        SortBy::NameAsc => a
+            .name_lower
+            .cmp(&b.name_lower)
+            .then_with(|| score_b.cmp(&score_a))
+            .then_with(|| a.id.cmp(&b.id)),
     }
 }
 
@@ -465,5 +549,167 @@ mod tests {
             assert_eq!(resp.hits.len(), 1, "查询 {q} 未命中中文文件");
             assert_eq!(resp.hits[0].name, "胖陈小铺广告素材.jpeg");
         }
+    }
+
+    #[test]
+    fn frecency_prefilter_boosts_only_exact_path_including_roots() {
+        let index = FileIndex::build_from_entries(
+            vec![PathBuf::from("/Users/demo/Downloads")],
+            vec![
+                RawEntry {
+                    path: PathBuf::from("/Users/demo/Downloads"),
+                    parent_path: None,
+                    name: "/Users/demo/Downloads".into(),
+                    kind: EntryKind::Directory,
+                    own_size: 0,
+                    modified_unix_ms: None,
+                },
+                RawEntry {
+                    path: PathBuf::from("/Users/demo/Downloads/a"),
+                    parent_path: Some(PathBuf::from("/Users/demo/Downloads")),
+                    name: "a".into(),
+                    kind: EntryKind::Directory,
+                    own_size: 0,
+                    modified_unix_ms: None,
+                },
+                RawEntry {
+                    path: PathBuf::from("/Users/demo/Downloads/b"),
+                    parent_path: Some(PathBuf::from("/Users/demo/Downloads")),
+                    name: "b".into(),
+                    kind: EntryKind::Directory,
+                    own_size: 0,
+                    modified_unix_ms: None,
+                },
+                RawEntry {
+                    path: PathBuf::from("/Users/demo/Downloads/a/report.pdf"),
+                    parent_path: Some(PathBuf::from("/Users/demo/Downloads/a")),
+                    name: "report.pdf".into(),
+                    kind: EntryKind::File,
+                    own_size: 5_000,
+                    modified_unix_ms: None,
+                },
+                RawEntry {
+                    path: PathBuf::from("/Users/demo/Downloads/b/report.pdf"),
+                    parent_path: Some(PathBuf::from("/Users/demo/Downloads/b")),
+                    name: "report.pdf".into(),
+                    kind: EntryKind::File,
+                    own_size: 1_000,
+                    modified_unix_ms: None,
+                },
+            ],
+            "test",
+            1,
+        );
+
+        let mut store = FrecencyStore::default();
+        store.record_open("/Users/demo/Downloads/b/report.pdf", Some("report"));
+        store.record_open("/Users/demo/Downloads", Some("downloads"));
+
+        let resp = index.search_with_frecency(
+            &SearchQuery {
+                raw: "report".into(),
+                limit: 10,
+                sort_by: SortBy::Relevance,
+            },
+            Some(&store),
+        );
+        assert_eq!(resp.hits.len(), 2);
+        // b/report.pdf 体积更小，但因 Frecency 精确路径加权排在第一位；同名 a/report.pdf 不应被误加权
+        assert_eq!(resp.hits[0].path, "/Users/demo/Downloads/b/report.pdf");
+        assert!(resp.hits[0].score > resp.hits[1].score);
+
+        let root_resp = index.search_with_frecency(
+            &SearchQuery {
+                raw: "downloads".into(),
+                limit: 10,
+                sort_by: SortBy::Relevance,
+            },
+            Some(&store),
+        );
+        assert_eq!(root_resp.hits.len(), 1);
+        assert!(root_resp.hits[0].score > 600);
+    }
+
+    #[test]
+    fn parallel_top_k_is_deterministic_and_exact_on_large_index() {
+        let total_files = 25_000usize;
+        let mut entries = Vec::with_capacity(total_files + 1);
+        entries.push(RawEntry {
+            path: PathBuf::from("/bench"),
+            parent_path: None,
+            name: "/bench".into(),
+            kind: EntryKind::Directory,
+            own_size: 0,
+            modified_unix_ms: Some(1_700_000_000_000),
+        });
+        for i in 0..total_files {
+            let name = if i == 12_345 {
+                "胖陈小铺广告素材.jpeg".to_string()
+            } else {
+                format!("file_{i:05}.dat")
+            };
+            entries.push(RawEntry {
+                path: PathBuf::from(format!("/bench/{name}")),
+                parent_path: Some(PathBuf::from("/bench")),
+                name,
+                kind: EntryKind::File,
+                own_size: (i as u64 + 1) * 10,
+                modified_unix_ms: Some(1_700_000_000_000 + i as i64),
+            });
+        }
+
+        let index = FileIndex::build_from_entries(vec![PathBuf::from("/bench")], entries, "test", 1);
+        let mut store = FrecencyStore::default();
+        store.record_open("/bench/胖陈小铺广告素材.jpeg", Some("素材"));
+
+        // 中文精确搜索不受大索引规模影响
+        let zh_resp = index.search_with_frecency(
+            &SearchQuery {
+                raw: "素材".into(),
+                limit: 80,
+                sort_by: SortBy::Relevance,
+            },
+            Some(&store),
+        );
+        assert_eq!(zh_resp.total_matched, 1);
+        assert_eq!(zh_resp.indexed_entries, total_files + 1);
+        assert_eq!(zh_resp.hits[0].name, "胖陈小铺广告素材.jpeg");
+
+        // 空查询按体积降序（默认）与按名称升序多次运行结果必须 100% 确定一致
+        let empty_size_1 = index.search_with_frecency(
+            &SearchQuery {
+                raw: "".into(),
+                limit: 20,
+                sort_by: SortBy::Relevance,
+            },
+            Some(&store),
+        );
+        let empty_size_2 = index.search_with_frecency(
+            &SearchQuery {
+                raw: "".into(),
+                limit: 20,
+                sort_by: SortBy::Relevance,
+            },
+            Some(&store),
+        );
+        assert_eq!(empty_size_1.total_matched, total_files + 1);
+        assert_eq!(empty_size_1.hits.len(), 20);
+        assert_eq!(empty_size_1.hits[0].name, "/bench");
+        assert_eq!(empty_size_1.hits[1].name, format!("file_{:05}.dat", total_files - 1));
+        let ids1: Vec<u64> = empty_size_1.hits.iter().map(|h| h.id).collect();
+        let ids2: Vec<u64> = empty_size_2.hits.iter().map(|h| h.id).collect();
+        assert_eq!(ids1, ids2);
+
+        let name_asc = index.search_with_frecency(
+            &SearchQuery {
+                raw: "".into(),
+                limit: 5,
+                sort_by: SortBy::NameAsc,
+            },
+            Some(&store),
+        );
+        assert_eq!(name_asc.hits[0].name, "/bench");
+        assert_eq!(name_asc.hits[1].name, "file_00000.dat");
+        assert_eq!(name_asc.hits[2].name, "file_00001.dat");
     }
 }

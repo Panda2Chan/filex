@@ -402,7 +402,7 @@ export function SettingsModal({
             <Sliders className="w-4 h-4 text-[#38BDF8]" />
             <h3 className="text-sm font-semibold text-[#E6EAF0]">FileX 设置</h3>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#21252D] text-[#8A94A6]">
-              v{runtime?.app_version ?? '0.1.5'}
+              v{runtime?.app_version ?? '0.1.6'}
             </span>
           </div>
           {!updateInstalling && (
@@ -609,8 +609,42 @@ export function SettingsModal({
                   </div>
                 )}
 
-                {/* Windows 内置极速全盘后台服务一键启用/卸载 */}
-                {!isMac && (
+                {/* Windows 内置极速全盘后台服务 / macOS 原生 FSEvents 实时监听卡片 */}
+                {isMac ? (
+                  <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Radio
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            runtime?.watcher.active ? 'text-emerald-400' : 'text-[#38BDF8]'
+                          }`}
+                        />
+                        <div className="text-xs font-medium text-[#E6EAF0] truncate">
+                          macOS 原生 FSEvents 实时增量监听
+                        </div>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                            runtime?.watcher.active
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                              : 'bg-[#21252D] text-[#8A94A6] border border-[#2D333E]'
+                          }`}
+                        >
+                          {runtime?.watcher.active ? '已开启实时同步' : '随索引自动挂载'}
+                        </span>
+                      </div>
+                      {runtime?.watcher.active && (
+                        <span className="text-[11px] font-mono text-emerald-300/90 shrink-0 tabular-nums">
+                          {runtime.watcher.backend} · 已同步 {runtime.watcher.events_applied} 条
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#7A8599] leading-relaxed">
+                      macOS 版已直接在内置引擎中接入系统原生{' '}
+                      <code className="text-[#CBD5E1]">FSEvents</code>{' '}
+                      内核事件流，无需安装独立后台服务或授权提权；文件新建、修改、重命名与删除会自动秒级同步到内存索引并实时更新目录体积。
+                    </p>
+                  </div>
+                ) : (
                   <div className="rounded-md border border-[#272B33] bg-[#14161A] p-3.5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
@@ -710,7 +744,11 @@ export function SettingsModal({
                   />
                   <ToggleRow
                     title="后台静默深度补全目录体积（第二阶段）"
-                    description="第一阶段先暂缓展开 node_modules、target、WinSxS 等海量目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。"
+                    description={
+                      isMac
+                        ? '第一阶段先暂缓展开 node_modules、target、Pods 等重型依赖目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。'
+                        : '第一阶段先暂缓展开 node_modules、target、WinSxS 等海量目录保证秒级可搜，随后在后台静默补全精确目录体积并无感刷新。'
+                    }
                     checked={runtime?.background_deep_index ?? true}
                     disabled={prefsBusy}
                     onChange={(next) =>
@@ -874,7 +912,9 @@ export function SettingsModal({
                       <span className="text-xs font-medium text-[#E6EAF0]">
                         {runtime?.service_connected
                           ? '已连接 FileX 后台常驻服务 (IPC)'
-                          : '当前使用内置引擎（进程内纯内存索引）'}
+                          : isMac && runtime?.watcher.active
+                            ? '当前使用内置引擎（原生 FSEvents 实时同步）'
+                            : '当前使用内置引擎（进程内纯内存索引）'}
                       </span>
                     </div>
                     <button
@@ -896,9 +936,21 @@ export function SettingsModal({
                       </div>
                     )}
                     <p className="leading-relaxed">
-                      提示：内置引擎默认 1 秒先扫常用目录，随后后台静默逐盘扩展全部磁盘；如需免 UAC
-                      直读 NTFS $MFT 秒扫全盘与 USN 实时增量监听，可在「索引与后台」页一键启用内置的{' '}
-                      <code className="text-[#CBD5E1]">filex-service</code>。
+                      {isMac ? (
+                        <>
+                          提示：macOS 版内置引擎已直接集成原生{' '}
+                          <code className="text-[#CBD5E1]">FSEvents</code>{' '}
+                          实时文件监听，无需安装额外后台服务即可秒级同步文件增删改；如同时在终端手动运行了{' '}
+                          <code className="text-[#CBD5E1]">filex-service</code>，也会自动通过 Unix
+                          Socket 共享索引。
+                        </>
+                      ) : (
+                        <>
+                          提示：内置引擎默认 1 秒先扫常用目录，随后后台静默逐盘扩展全部磁盘；如需免
+                          UAC 直读 NTFS $MFT 秒扫全盘与 USN 实时增量监听，可在「索引与后台」页一键启用内置的{' '}
+                          <code className="text-[#CBD5E1]">filex-service</code>。
+                        </>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -908,11 +960,12 @@ export function SettingsModal({
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-[#E6EAF0]">本地配置目录（零残留卸载承诺）</div>
                     <p className="text-[10.5px] font-mono text-[#7A8599] truncate mt-0.5">
-                      {runtime?.config_dir || '%APPDATA%\\FileX'}
+                      {runtime?.config_dir || (isMac ? '~/.config/filex' : '%APPDATA%\\FileX')}
                     </p>
                     <p className="text-[11px] text-[#687385] mt-1">
-                      仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。卸载 FileX
-                      时会自动停止并删除后台服务，并彻底清理全部配置与缓存，不留系统痕迹。
+                      {isMac
+                        ? '仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。将 FileX.app 移入废纸篓并删除此配置目录即可彻底零残留卸载。'
+                        : '仅保存 settings.json 与 frecency.json（索引纯内存驻留不落盘）。卸载 FileX 时会自动停止并删除后台服务，并彻底清理全部配置与缓存，不留系统痕迹。'}
                     </p>
                   </div>
                   <button
@@ -941,7 +994,7 @@ export function SettingsModal({
                     </div>
                   </div>
                   <span className="font-mono text-xs px-2 py-1 rounded bg-[#21252D] text-[#38BDF8] shrink-0">
-                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.5'}
+                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.1.6'}
                   </span>
                 </div>
 

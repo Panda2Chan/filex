@@ -3,7 +3,7 @@
 //! 越用越懂用户习惯：记录每次在 FileX 中打开的文件或应用及当时的查询词，
 //! 下次搜索相同前缀时自动将最常打开的目标置顶，持久化保存在本地用户配置目录。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,27 @@ impl FrecencyStore {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// 提取已记录路径的小写基名与归一化完整路径集合，供搜索引擎做 O(1) 预过滤，
+    /// 避免在百万级节点搜索时对未命中的节点反复拼接完整路径。
+    pub fn tracked_match_names(&self) -> HashSet<String> {
+        let mut names = HashSet::with_capacity(self.entries.len().saturating_mul(2));
+        for key in self.entries.keys() {
+            names.insert(key.clone());
+            let trimmed = key.trim_end_matches(['/', '\\']);
+            if !trimmed.is_empty() {
+                if trimmed.len() != key.len() {
+                    names.insert(trimmed.to_string());
+                }
+                if let Some(base) = trimmed.rsplit(['/', '\\']).next() {
+                    if !base.is_empty() {
+                        names.insert(base.to_string());
+                    }
+                }
+            }
+        }
+        names
     }
 }
 

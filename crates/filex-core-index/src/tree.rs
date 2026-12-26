@@ -267,6 +267,9 @@ impl FileIndex {
     pub fn insert_entry(&mut self, entry: RawEntry) -> u32 {
         if let Some(&existing_id) = self.path_to_id.get(&entry.path) {
             if !self.nodes[existing_id as usize].deleted {
+                if entry.modified_unix_ms.is_some() {
+                    self.nodes[existing_id as usize].modified_unix_ms = entry.modified_unix_ms;
+                }
                 if !self.nodes[existing_id as usize].is_dir() {
                     self.update_file_size(&entry.path, entry.own_size);
                 }

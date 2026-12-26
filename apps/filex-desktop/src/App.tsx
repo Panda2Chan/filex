@@ -63,10 +63,16 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const viewRef = useRef<ViewMode>(view);
   const queryRef = useRef(query);
   const sortByRef = useRef(sortBy);
   const statsRef = useRef<IndexStats | null>(stats);
+  const searchSeqRef = useRef(0);
+  const appsSeqRef = useRef(0);
+  const storageSeqRef = useRef(0);
+  const isComposingRef = useRef(false);
 
+  viewRef.current = view;
   queryRef.current = query;
   sortByRef.current = sortBy;
   statsRef.current = stats;
@@ -208,12 +214,14 @@ export function App() {
       showToast(
         nextRuntime.service_connected
           ? '已直连 FileX 后台常驻服务 (IPC)'
-          : '未检测到运行中的 filex-service，继续使用内置索引',
+          : isMac && nextRuntime.watcher.active
+            ? `当前使用内置引擎（原生 ${nextRuntime.watcher.backend} 实时监听中）`
+            : '未检测到运行中的 filex-service，继续使用内置索引',
       );
     } catch (err) {
       showToast(`重连检测失败: ${String(err)}`);
     }
-  }, [showToast]);
+  }, [isMac, showToast]);
 
   const handleInstallService = useCallback(async () => {
     setServiceBusy(true);
@@ -253,11 +261,16 @@ export function App() {
 
   const runSearch = useCallback(
     async (raw: string, sort: SortBy) => {
+      const seq = ++searchSeqRef.current;
       try {
         const [resp, cmdItems] = await Promise.all([
           filexApi.searchEntries({ raw, limit: 80, sort_by: sort }),
           filexApi.queryCommands(raw),
         ]);
+        // 按递增请求序号防乱序覆盖，彻底杜绝较慢的旧搜索（如空查询）晚返回盖掉当前关键词结果
+        if (seq !== searchSeqRef.current) {
+          return;
+        }
         setSearchResp(resp);
         setCommands(cmdItems);
         setSelectedIdx(0);
@@ -277,21 +290,31 @@ export function App() {
   );
 
   const loadApps = useCallback(async (raw: string, refresh = false) => {
+    const seq = ++appsSeqRef.current;
     setAppsLoading(true);
     try {
       const list = await filexApi.listInstalledApps(raw, refresh);
+      if (seq !== appsSeqRef.current) {
+        return;
+      }
       setApps(list);
       setSelectedIdx(0);
     } catch (err) {
       console.error(err);
     } finally {
-      setAppsLoading(false);
+      if (seq === appsSeqRef.current) {
+        setAppsLoading(false);
+      }
     }
   }, []);
 
   const loadStorage = useCallback(async (path?: string) => {
+    const seq = ++storageSeqRef.current;
     try {
       const overview = await filexApi.getStorageOverview(path, 80);
+      if (seq !== storageSeqRef.current) {
+        return;
+      }
       setStorage(overview);
       setSelectedIdx(0);
     } catch (err) {
@@ -369,7 +392,7 @@ export function App() {
     };
   }, [handleCheckUpdate]);
 
-  // 窗口通过快捷键或菜单栏图标唤起时，自动聚焦并全选搜索框
+  // 窗口通过快捷键或菜单栏图标唤起时，自动聚焦并全选搜索框，同时静默同步隐藏期间发生的实时文件变更
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -377,6 +400,10 @@ export function App() {
       .onWindowShown(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
+        void loadStats();
+        if (viewRef.current === 'search' && !isComposingRef.current) {
+          void runSearch(queryRef.current, sortByRef.current);
+        }
       })
       .then((fn) => {
         if (disposed) fn();
@@ -386,7 +413,7 @@ export function App() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [loadStats, runSearch]);
 
   // 监听后台索引完成、逐盘静默进度与深度体积补全事件（保持稳定订阅，避免输入搜索词时反复解绑漏收事件）
   useEffect(() => {
@@ -401,7 +428,9 @@ export function App() {
         if (readyStats.scanner_backend !== 'parallel-walk-fast') {
           setDeepIndexing(false);
         }
-        void runSearch(queryRef.current, sortByRef.current);
+        if (viewRef.current === 'search' && !isComposingRef.current) {
+          void runSearch(queryRef.current, sortByRef.current);
+        }
       })
       .then((fn) => {
         if (disposed) fn();
@@ -431,19 +460,27 @@ export function App() {
     };
   }, [runSearch]);
 
-  // 启动时加载状态，并在后台异步索引刚完成时自动刷新一次
+  // 启动时加载状态，并在后台异步索引刚完成时按当前搜索词刷新一次（绝不硬编码空词覆盖用户输入）
   useEffect(() => {
     void loadStats();
     const timer = window.setTimeout(() => {
       void loadStats();
-      void runSearch('', 'relevance');
+      if (viewRef.current === 'search' && !isComposingRef.current) {
+        void runSearch(queryRef.current, sortByRef.current);
+      }
     }, 800);
     return () => window.clearTimeout(timer);
   }, [loadStats, runSearch]);
 
-  // 根据当前视图响应搜索框变化
+  // 根据当前视图响应搜索框变化（中文 IME 选词组合态暂缓发请求，上屏后立即精准检索）
   useEffect(() => {
+    if (isComposingRef.current) {
+      return;
+    }
     const timer = window.setTimeout(() => {
+      if (isComposingRef.current) {
+        return;
+      }
       if (view === 'search') {
         void runSearch(query, sortBy);
       } else if (view === 'apps') {
@@ -894,6 +931,19 @@ export function App() {
             spellCheck={false}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false;
+              const committed = e.currentTarget.value;
+              setQuery(committed);
+              if (viewRef.current === 'search') {
+                void runSearch(committed, sortByRef.current);
+              } else if (viewRef.current === 'apps') {
+                void loadApps(committed, false);
+              }
+            }}
             placeholder={
               view === 'apps'
                 ? '搜索已安装应用，快速查看主启动 exe 与卸载程序...'
@@ -905,6 +955,7 @@ export function App() {
             <button
               type="button"
               onClick={() => {
+                isComposingRef.current = false;
                 setQuery('');
                 inputRef.current?.focus();
               }}
@@ -1141,7 +1192,9 @@ export function App() {
             title={
               runtime?.service_connected
                 ? `已通过 ${runtime.ipc_endpoint} 直连后台常驻服务（点击刷新）`
-                : `未连接后台服务，当前使用内置索引（点击尝试连接 ${runtime?.ipc_endpoint ?? 'IPC'}）`
+                : isMac && runtime?.watcher.active
+                  ? `内置引擎运行中（原生 ${runtime.watcher.backend} 实时增量监听，点击刷新状态）`
+                  : `未连接后台服务，当前使用内置索引（点击尝试连接 ${runtime?.ipc_endpoint ?? 'IPC'}）`
             }
             className="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-[#1E232B] transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
@@ -1225,7 +1278,7 @@ export function App() {
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'
             }`}
           >
-            v{runtime?.app_version ?? '0.1.5'}
+            v{runtime?.app_version ?? '0.1.6'}
             {updateInfo?.available ? ' · 有更新' : ''}
           </button>
         </div>

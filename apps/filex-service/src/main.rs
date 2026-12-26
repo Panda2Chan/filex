@@ -380,11 +380,23 @@ mod tests {
             other => panic!("unexpected stats: {other:?}"),
         }
 
-        // 2. 新增一个 4096 字节的文件，并触发一次实时增量同步
+        // 2. 新增一个 4096 字节的文件，并等待实时增量监听器同步（兼容异步 FSEvents / USN）
         let added = tmp_dir.join("live_added.dat");
         std::fs::write(&added, vec![2u8; 4096]).unwrap();
-        let applied = engine.sync_incremental_changes().await;
-        assert!(applied >= 1);
+        let mut added_synced = false;
+        for _ in 0..40 {
+            let applied = engine.sync_incremental_changes().await;
+            if applied > 0 {
+                if let IpcResponse::Stats(s) = engine.handle_request(IpcRequest::GetStats).await {
+                    if s.total_size == 6144 {
+                        added_synced = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(added_synced, "新增文件未能在预期时间内完成增量同步");
 
         // 3. 通过 IPC Search 验证无需全量重扫就能立刻搜到新文件且根目录体积已变为 6144
         match engine
@@ -408,8 +420,20 @@ mod tests {
 
         // 4. 删除新增文件并增量同步，根目录体积回到 2048
         std::fs::remove_file(&added).unwrap();
-        let removed_applied = engine.sync_incremental_changes().await;
-        assert!(removed_applied >= 1);
+        let mut removed_synced = false;
+        for _ in 0..40 {
+            let applied = engine.sync_incremental_changes().await;
+            if applied > 0 {
+                if let IpcResponse::Stats(s) = engine.handle_request(IpcRequest::GetStats).await {
+                    if s.total_size == 2048 {
+                        removed_synced = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(removed_synced, "删除文件未能在预期时间内完成增量同步");
         match engine.handle_request(IpcRequest::GetStats).await {
             IpcResponse::Stats(s) => assert_eq!(s.total_size, 2048),
             other => panic!("unexpected stats after delete: {other:?}"),
