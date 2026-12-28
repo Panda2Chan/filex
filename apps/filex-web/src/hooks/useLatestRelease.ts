@@ -8,7 +8,7 @@ import {
 } from '../data/releases';
 
 const LATEST_RELEASE_API = 'https://api.github.com/repos/Panda2Chan/filex/releases/latest';
-const CACHE_KEY = 'filex_latest_release_v1';
+const CACHE_KEY = 'filex_latest_release_v2';
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
 interface GithubReleaseAsset {

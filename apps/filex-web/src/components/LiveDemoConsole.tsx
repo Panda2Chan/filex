@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { DEMO_APP_PROFILES, DEMO_FILES } from '../data/releases';
+import type { SiteMessages } from '../i18n/messages';
 
 type DemoTab = 'search' | 'apps' | 'storage';
 
@@ -49,7 +50,11 @@ const TREEMAP_BLOCKS = [
   { name: 'target', size: '4.5 GB', pct: '4.9%', left: 84, top: 58, w: 16, h: 42, tone: '#3A3228' },
 ];
 
-export function LiveDemoConsole() {
+interface LiveDemoConsoleProps {
+  t: SiteMessages['demo'];
+}
+
+export function LiveDemoConsole({ t }: LiveDemoConsoleProps) {
   const [tab, setTab] = useState<DemoTab>('search');
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -100,51 +105,51 @@ export function LiveDemoConsole() {
             setTab('search');
             setSelectedIdx(0);
           }}
-          placeholder="试着输入 type:dir、ext:exe 或 256gb to mb..."
+          placeholder={t.placeholder}
           className="w-full bg-transparent text-[13px] text-[#E6EAF0] placeholder:text-[#667285] focus:outline-none"
         />
         <span className="shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F6821F]/15 text-[#F6821F] border border-[#F6821F]/35">
-          在线试玩
+          {t.liveBadge}
         </span>
       </div>
 
       {/* 三视图切换条 */}
-      <div className="flex items-center justify-between px-3 h-9 border-b border-[#252A34] bg-[#14171D] text-[11px]">
-        <div className="flex items-center gap-1">
+      <div className="flex items-center justify-between gap-2 px-3 h-9 border-b border-[#252A34] bg-[#14171D] text-[11px]">
+        <div className="flex items-center gap-1 min-w-0">
           <button
             type="button"
             onClick={() => setTab('search')}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
               tab === 'search' ? 'bg-[#232833] text-white font-medium' : 'text-[#8A94A6] hover:text-white'
             }`}
           >
-            <Search className="w-3 h-3" />
-            全局搜索
+            <Search className="w-3 h-3 shrink-0" />
+            {t.tabs.search}
           </button>
           <button
             type="button"
             onClick={() => setTab('apps')}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
               tab === 'apps' ? 'bg-[#232833] text-white font-medium' : 'text-[#8A94A6] hover:text-white'
             }`}
           >
-            <AppWindow className="w-3 h-3" />
-            应用关键文件
+            <AppWindow className="w-3 h-3 shrink-0" />
+            {t.tabs.apps}
           </button>
           <button
             type="button"
             onClick={() => setTab('storage')}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer ${
+            className={`flex items-center gap-1.5 px-2 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
               tab === 'storage' ? 'bg-[#232833] text-white font-medium' : 'text-[#8A94A6] hover:text-white'
             }`}
           >
-            <HardDrive className="w-3 h-3" />
-            磁盘 Treemap
+            <HardDrive className="w-3 h-3 shrink-0" />
+            {t.tabs.storage}
           </button>
         </div>
 
-        <span className="text-[10px] font-mono text-[#7A8599] tabular-nums">
-          156 µs · NTFS $MFT
+        <span className="hidden sm:inline text-[10px] font-mono text-[#7A8599] tabular-nums shrink-0">
+          {t.engineBadge}
         </span>
       </div>
 
@@ -153,7 +158,7 @@ export function LiveDemoConsole() {
         <div className="min-h-[296px] flex flex-col">
           {/* 快速点选演示词 */}
           <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[#252A34]/70 bg-[#12151A] overflow-x-auto">
-            <span className="text-[10px] text-[#687385] shrink-0">点选体验:</span>
+            <span className="text-[10px] text-[#687385] shrink-0">{t.tryLabel}</span>
             {['type:dir', 'ext:exe', '256gb to mb', ''].map((preset) => (
               <button
                 key={preset || 'reset'}
@@ -164,7 +169,7 @@ export function LiveDemoConsole() {
                 }}
                 className="shrink-0 px-1.5 py-0.5 text-[10px] font-mono rounded bg-[#1B2029] text-[#B6C0D0] border border-[#2A303B] hover:border-[#F6821F]/70 hover:text-white cursor-pointer"
               >
-                {preset || '全部重置'}
+                {preset || t.resetLabel}
               </button>
             ))}
           </div>
@@ -175,11 +180,11 @@ export function LiveDemoConsole() {
                 <Sparkles className="w-4 h-4 text-[#F6821F]" />
                 <div>
                   <div className="text-sm font-semibold text-white tabular-nums">= {calcResult}</div>
-                  <div className="text-[10.5px] text-[#8A94A6]">实时计算结果 · Enter 一键复制</div>
+                  <div className="text-[10.5px] text-[#8A94A6]">{t.calcSubtitle}</div>
                 </div>
               </div>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F6821F]/15 text-[#F6821F]">
-                计算器
+                {t.calcBadge}
               </span>
             </div>
           )}
@@ -187,9 +192,7 @@ export function LiveDemoConsole() {
           <div className="grid grid-cols-1 sm:grid-cols-12 flex-1">
             <div className="sm:col-span-7 divide-y divide-[#252A34]/50 border-b sm:border-b-0 sm:border-r border-[#252A34]">
               {filteredFiles.length === 0 ? (
-                <div className="p-6 text-center text-xs text-[#7A8599]">
-                  无匹配文件，试试点上方快捷演示词
-                </div>
+                <div className="p-6 text-center text-xs text-[#7A8599]">{t.noMatches}</div>
               ) : (
                 filteredFiles.map((item, idx) => {
                   const active = idx === Math.min(selectedIdx, filteredFiles.length - 1);
@@ -210,7 +213,9 @@ export function LiveDemoConsole() {
                         <File className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
                       )}
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-medium text-[#E6EAF0] truncate">{item.name}</div>
+                        <div className="text-xs font-medium text-[#E6EAF0] truncate">
+                          {item.name}
+                        </div>
                         <div className="text-[10px] text-[#7A8599] truncate">{item.path}</div>
                       </div>
                       <div className="w-16 text-right shrink-0">
@@ -242,29 +247,31 @@ export function LiveDemoConsole() {
                       <div className="text-[#CBD5E1] truncate">\{activeFile.name}</div>
                     </div>
                     <div className="flex justify-between text-[#8A94A6] pt-1">
-                      <span>汇总体积</span>
+                      <span>{t.summarySize}</span>
                       <span className="text-white font-semibold tabular-nums">
                         {activeFile.sizeLabel}
                       </span>
                     </div>
-                    {activeFile.itemsCount && (
+                    {activeFile.itemsCountRaw && (
                       <div className="flex justify-between text-[#8A94A6]">
-                        <span>包含条目</span>
-                        <span className="text-[#CBD5E1] tabular-nums">{activeFile.itemsCount}</span>
+                        <span>{t.itemsCountLabel}</span>
+                        <span className="text-[#CBD5E1] tabular-nums">
+                          {t.itemsSuffix(activeFile.itemsCountRaw)}
+                        </span>
                       </div>
                     )}
                   </div>
                   <div className="pt-3 flex items-center gap-1.5">
                     <span className="flex-1 text-center py-1 rounded bg-[#D94E00] text-white font-medium text-[11px]">
-                      Enter 打开
+                      {t.enterOpen}
                     </span>
                     <span className="px-2 py-1 rounded bg-[#232833] text-[#CBD5E1] text-[11px]">
-                      Tab 钻取
+                      {t.tabDrill}
                     </span>
                   </div>
                 </>
               ) : (
-                <div className="text-[#687385] my-auto text-center">选择左侧条目预览</div>
+                <div className="text-[#687385] my-auto text-center">{t.selectToPreview}</div>
               )}
             </div>
           </div>
@@ -275,13 +282,17 @@ export function LiveDemoConsole() {
         <div className="min-h-[296px] p-3.5 space-y-2.5 bg-[#15181F]">
           <div className="flex items-center justify-between text-xs">
             <span className="font-semibold text-white">Visual Studio Code · v1.99.2</span>
-            <span className="text-[11px] text-[#F6821F] tabular-nums">412 MB + 1.96 GB 关联数据</span>
+            <span className="text-[11px] text-[#F6821F] tabular-nums">{t.appExtraData}</span>
           </div>
           {[
-            { tag: '主启动程序', val: DEMO_APP_PROFILES[0].executable, accent: false },
-            { tag: '卸载程序', val: DEMO_APP_PROFILES[0].uninstallCmd ?? '', accent: true },
-            { tag: '注册表 Uninstall 键', val: DEMO_APP_PROFILES[0].registryKey ?? '', accent: false },
-            { tag: 'AppData 残留扫描', val: 'C:\\Users\\Dev\\AppData\\Roaming\\Code (1.28 GB)', accent: true },
+            { tag: t.appTags.executable, val: DEMO_APP_PROFILES[0].executable, accent: false },
+            { tag: t.appTags.uninstaller, val: DEMO_APP_PROFILES[0].uninstallCmd ?? '', accent: true },
+            { tag: t.appTags.registry, val: DEMO_APP_PROFILES[0].registryKey ?? '', accent: false },
+            {
+              tag: t.appTags.residuals,
+              val: 'C:\\Users\\Dev\\AppData\\Roaming\\Code (1.28 GB)',
+              accent: true,
+            },
           ].map((row) => (
             <div
               key={row.tag}
@@ -292,7 +303,11 @@ export function LiveDemoConsole() {
               }`}
             >
               <div className="flex items-center justify-between text-[11px]">
-                <span className={row.accent ? 'text-[#F6821F] font-medium' : 'text-[#CBD5E1] font-medium'}>
+                <span
+                  className={
+                    row.accent ? 'text-[#F6821F] font-medium' : 'text-[#CBD5E1] font-medium'
+                  }
+                >
                   {row.tag}
                 </span>
                 {row.accent && <Trash2 className="w-3 h-3 text-[#F6821F]" />}
@@ -307,7 +322,7 @@ export function LiveDemoConsole() {
         <div className="min-h-[296px] p-3 flex flex-col gap-2.5 bg-[#14171D]">
           <div className="flex items-center justify-between text-[11px] text-[#8A94A6]">
             <span className="font-mono text-[#CBD5E1]">C:\Users\PanChan</span>
-            <span className="text-[#F6821F] font-semibold tabular-nums">合计 92.4 GB</span>
+            <span className="text-[#F6821F] font-semibold tabular-nums">{t.storageTotal}</span>
           </div>
           <div className="relative flex-1 min-h-[205px] rounded border border-[#252A34] overflow-hidden">
             {TREEMAP_BLOCKS.map((b) => (
@@ -332,7 +347,7 @@ export function LiveDemoConsole() {
             ))}
           </div>
           <div className="text-[10.5px] text-[#8A94A6] flex items-center justify-between">
-            <span>{hoveredBlock ?? '悬停任意色块查看目录体积占比'}</span>
+            <span>{hoveredBlock ?? t.hoverBlockHint}</span>
             <span className="font-mono text-[#CBD5E1]">Squarified Treemap</span>
           </div>
         </div>
@@ -341,13 +356,13 @@ export function LiveDemoConsole() {
       {/* 底部快捷键栏 */}
       <div className="flex items-center justify-between px-3.5 h-8 border-t border-[#252A34] bg-[#101318] text-[10.5px] text-[#7A8599]">
         <div className="flex items-center gap-3 font-mono">
-          <span>Alt+Space 显隐</span>
-          <span>↑↓ 选择</span>
-          <span>⌘1/2/3 切视图</span>
+          <span>{t.footerShortcuts[0]}</span>
+          <span>{t.footerShortcuts[1]}</span>
+          <span>{t.footerShortcuts[2]}</span>
         </div>
         <span className="flex items-center gap-1.5 text-emerald-400">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-          IPC 服务就绪
+          {t.ipcReady}
         </span>
       </div>
     </div>
