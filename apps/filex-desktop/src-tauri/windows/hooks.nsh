@@ -73,6 +73,7 @@
   ; During auto-update ($UpdateMode == 1), user configuration is preserved.
   ${If} $UpdateMode != 1
     SetShellVarContext current
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "FileX"
     RmDir /r "$APPDATA\FileX"
     RmDir /r "$LOCALAPPDATA\FileX"
     RmDir /r "$APPDATA\com.filex.desktop"

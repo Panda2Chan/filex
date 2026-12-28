@@ -56,6 +56,7 @@ interface SettingsModalProps {
     persistIndexSnapshot?: boolean,
   ) => Promise<void>;
   onToggleAutoHide: (enabled: boolean) => Promise<void>;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
   onTogglePin: (pinned: boolean) => Promise<void>;
   onReconnectService: () => Promise<void>;
   onInstallService: () => Promise<void>;
@@ -191,6 +192,7 @@ export function SettingsModal({
   onApplyIndexRoots,
   onUpdateIndexPrefs,
   onToggleAutoHide,
+  onToggleAutostart,
   onTogglePin,
   onReconnectService,
   onInstallService,
@@ -213,6 +215,7 @@ export function SettingsModal({
   const [suggested, setSuggested] = useState<SuggestedRoot[]>([]);
   const [customPath, setCustomPath] = useState('');
   const [prefsBusy, setPrefsBusy] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const userEditedRootsRef = useRef(false);
 
   const presets: PresetOption[] = isMac
@@ -412,7 +415,7 @@ export function SettingsModal({
             <Sliders className="w-4 h-4 text-[#38BDF8]" />
             <h3 className="text-sm font-semibold text-[#E6EAF0]">FileX 设置</h3>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#21252D] text-[#8A94A6]">
-              v{runtime?.app_version ?? '0.2.1'}
+              v{runtime?.app_version ?? '0.2.2'}
             </span>
           </div>
           {!updateInstalling && (
@@ -939,6 +942,21 @@ export function SettingsModal({
             {tab === 'general' && (
               <div className="space-y-3">
                 <ToggleRow
+                  title="开机自动静默启动"
+                  description={
+                    isMac
+                      ? '默认关闭。开启后登录 macOS 自动静默驻留顶部菜单栏（不弹主窗口），随时按热键秒呼。'
+                      : '默认关闭。开启后开机自动静默驻留系统托盘（不弹主窗口），卸载 FileX 时自动清理启动项。'
+                  }
+                  checked={Boolean(runtime?.autostart_enabled)}
+                  disabled={autostartBusy}
+                  onChange={(next) => {
+                    setAutostartBusy(true);
+                    void onToggleAutostart(next).finally(() => setAutostartBusy(false));
+                  }}
+                />
+
+                <ToggleRow
                   title="失去焦点时自动隐藏悬浮窗"
                   description="像 Spotlight / Raycast 一样，点击其他应用窗口时自动隐藏到系统托盘（置顶锁定时不隐藏）。"
                   checked={runtime?.auto_hide_on_blur ?? true}
@@ -1016,8 +1034,8 @@ export function SettingsModal({
                     </p>
                     <p className="text-[11px] text-[#687385] mt-1">
                       {isMac
-                        ? '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。将 FileX.app 移入废纸篓并删除此配置目录即可彻底零残留卸载。'
-                        : '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。卸载 FileX 时会自动停止并删除后台服务，并彻底清理全部配置与快照，不留系统痕迹。'}
+                        ? '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。卸载前请先关闭开机自启，再将 FileX.app 移入废纸篓并删除此目录即可彻底零残留。'
+                        : '仅保存 settings.json、frecency.json 与可选 LZ4 压缩快照 index.bin。卸载 FileX 时会自动停止并删除后台服务、清理开机启动项与全部配置快照，不留系统痕迹。'}
                     </p>
                   </div>
                   <button
@@ -1046,7 +1064,7 @@ export function SettingsModal({
                     </div>
                   </div>
                   <span className="font-mono text-xs px-2 py-1 rounded bg-[#21252D] text-[#38BDF8] shrink-0">
-                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.2.1'}
+                    v{updateInfo?.current_version ?? runtime?.app_version ?? '0.2.2'}
                   </span>
                 </div>
 

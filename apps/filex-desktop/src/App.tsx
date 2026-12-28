@@ -161,6 +161,23 @@ export function App() {
     [showToast],
   );
 
+  const handleToggleAutostart = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const confirmed = await filexApi.setAutostart(enabled);
+        setRuntime((prev) => (prev ? { ...prev, autostart_enabled: confirmed } : prev));
+        showToast(
+          confirmed
+            ? '已开启开机静默自启动（登录系统后自动驻留后台托盘/菜单栏）'
+            : '已关闭开机自启动',
+        );
+      } catch (err) {
+        showToast(`更新开机自启动失败: ${String(err)}`);
+      }
+    },
+    [showToast],
+  );
+
   const handleSetShortcut = useCallback(
     async (preset: string) => {
       const res = await filexApi.setGlobalShortcut(preset);
@@ -1281,7 +1298,7 @@ export function App() {
                 : 'text-[#7A8599] hover:text-[#E6EAF0]'
             }`}
           >
-            v{runtime?.app_version ?? '0.2.1'}
+            v{runtime?.app_version ?? '0.2.2'}
             {updateInfo?.available ? ' · 有更新' : ''}
           </button>
         </div>
@@ -1307,6 +1324,7 @@ export function App() {
           onApplyIndexRoots={handleApplyIndexRoots}
           onUpdateIndexPrefs={handleUpdateIndexPrefs}
           onToggleAutoHide={handleToggleAutoHide}
+          onToggleAutostart={handleToggleAutostart}
           onTogglePin={handleSetPin}
           onReconnectService={handleReconnectService}
           onInstallService={handleInstallService}

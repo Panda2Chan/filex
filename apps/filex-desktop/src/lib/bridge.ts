@@ -143,6 +143,7 @@ export const filexApi = {
         },
         pinned: false,
         auto_hide_on_blur: true,
+        autostart_enabled: false,
         index_all_volumes: true,
         background_deep_index: true,
         index_heavy_dirs: false,
@@ -158,7 +159,7 @@ export const filexApi = {
         active_shortcut_preset: 'alt+space',
         indexing_initial: false,
         indexing_deep: false,
-        app_version: '0.2.1',
+        app_version: '0.2.2',
       };
     }
     return invoke<RuntimeStatus>('get_runtime_status');
@@ -172,6 +173,11 @@ export const filexApi = {
   async setAutoHideOnBlur(enabled: boolean): Promise<boolean> {
     if (!isTauriRuntime()) return enabled;
     return invoke<boolean>('set_auto_hide_on_blur', { enabled });
+  },
+
+  async setAutostart(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return enabled;
+    return invoke<boolean>('set_autostart', { enabled });
   },
 
   async setIndexPreferences(
@@ -238,7 +244,7 @@ export const filexApi = {
   async checkForUpdate(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        current_version: '0.2.1',
+        current_version: '0.2.2',
         available: false,
         latest_version: null,
         notes: null,

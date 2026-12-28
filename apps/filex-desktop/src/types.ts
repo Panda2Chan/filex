@@ -164,6 +164,7 @@ export interface RuntimeStatus {
   watcher: WatcherStatus;
   pinned: boolean;
   auto_hide_on_blur: boolean;
+  autostart_enabled?: boolean;
   index_all_volumes?: boolean;
   background_deep_index?: boolean;
   index_heavy_dirs?: boolean;

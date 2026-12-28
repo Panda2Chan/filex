@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+#[cfg(desktop)]
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
@@ -47,6 +49,8 @@ struct RuntimeStatus {
     watcher: WatcherStatus,
     pinned: bool,
     auto_hide_on_blur: bool,
+    /// 是否已开启开机静默自启动（实时读取系统启动项真实状态，默认关闭）
+    autostart_enabled: bool,
     /// 启动时自动静默索引全部本地磁盘
     index_all_volumes: bool,
     /// 是否在第一阶段快速检索后继续后台静默补全重型目录精确体积
@@ -303,6 +307,16 @@ async fn get_runtime_status(
     let service_installed = tauri::async_runtime::spawn_blocking(is_windows_service_installed)
         .await
         .unwrap_or(false);
+    let autostart_enabled = {
+        #[cfg(desktop)]
+        {
+            app.autolaunch().is_enabled().unwrap_or(false)
+        }
+        #[cfg(not(desktop))]
+        {
+            false
+        }
+    };
     let snap_bytes = state.snapshot_size_bytes.load(Ordering::Relaxed);
     let snap_saved = state.snapshot_saved_unix_ms.load(Ordering::Relaxed);
     Ok(RuntimeStatus {
@@ -316,6 +330,7 @@ async fn get_runtime_status(
         watcher,
         pinned: state.pinned.load(Ordering::Relaxed),
         auto_hide_on_blur: state.auto_hide_on_blur.load(Ordering::Relaxed),
+        autostart_enabled,
         index_all_volumes: state.index_all_volumes.load(Ordering::Relaxed),
         background_deep_index: state.background_deep_index.load(Ordering::Relaxed),
         index_heavy_dirs: state.index_heavy_dirs.load(Ordering::Relaxed),
@@ -547,6 +562,29 @@ fn set_auto_hide_on_blur(enabled: bool, state: State<'_, AppState>) -> Result<bo
     settings.auto_hide_on_blur = enabled;
     save_user_settings(&settings);
     Ok(enabled)
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        let manager = app.autolaunch();
+        if enabled {
+            manager
+                .enable()
+                .map_err(|e| format!("开启开机自启动失败: {e}"))?;
+        } else {
+            manager
+                .disable()
+                .map_err(|e| format!("关闭开机自启动失败: {e}"))?;
+        }
+        Ok(manager.is_enabled().unwrap_or(enabled))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (enabled, app);
+        Err("当前平台不支持开机自启动".into())
+    }
 }
 
 #[tauri::command]
@@ -2983,15 +3021,24 @@ pub fn run() {
 
     let mut builder = tauri::Builder::default();
 
-    // 单例模式：必须作为首个插件注册，Windows/macOS/Linux 再次启动时直接唤起已有主窗口
+    // 单例模式：必须作为首个插件注册，Windows/macOS/Linux 再次启动时直接唤起已有主窗口（静默自启参数除外）
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            info!("检测到重复启动实例，自动唤起已有 FileX 主窗口");
-            if let Some(window) = app.get_webview_window("main") {
-                show_main_window(app, &window);
-            }
-        }));
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                let silent = args.iter().any(|a| a == "--silent" || a == "--autostart");
+                if silent {
+                    return;
+                }
+                info!("检测到重复启动实例，自动唤起已有 FileX 主窗口");
+                if let Some(window) = app.get_webview_window("main") {
+                    show_main_window(app, &window);
+                }
+            }))
+            .plugin(tauri_plugin_autostart::init(
+                MacosLauncher::LaunchAgent,
+                Some(vec!["--silent"]),
+            ));
     }
 
     builder
@@ -3035,11 +3082,17 @@ pub fn run() {
                 let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
 
+            let silent_launch = std::env::args().any(|a| a == "--silent" || a == "--autostart");
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_visible_on_all_workspaces(true);
                 let state = app.state::<AppState>();
                 if state.pinned.load(Ordering::Relaxed) {
                     let _ = window.set_always_on_top(true);
+                }
+                if silent_launch {
+                    info!("FileX 以开机静默模式启动至后台托盘/菜单栏（未弹出主窗口）");
+                } else {
+                    show_main_window(app.handle(), &window);
                 }
             }
 
@@ -3232,6 +3285,7 @@ pub fn run() {
             uninstall_background_service,
             set_window_pin,
             set_auto_hide_on_blur,
+            set_autostart,
             set_index_preferences,
             open_config_dir,
             set_global_shortcut,
